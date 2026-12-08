@@ -126,7 +126,24 @@ public:
   /// Instantiate a domain based on the arguments provided or fail.
   FailureOr<om::evaluator::EvaluatorValuePtr>
   instantiate(om::Evaluator &evaluator) {
-    return evaluator.instantiate(name, parameters);
+    auto cls = evaluator.getModule().lookupSymbol<om::ClassLike>(name);
+    if (!cls)
+      return evaluator.instantiate(name, parameters);
+
+    // Automatically supply an empty registry for each registry parameter.
+    SmallVector<om::evaluator::EvaluatorValuePtr> args;
+    size_t paramIdx = 0;
+    for (auto argType : cls.getBodyBlock()->getArgumentTypes()) {
+      if (auto registry = dyn_cast<om::RegistryType>(argType)) {
+        args.push_back(std::make_shared<om::evaluator::ListValue>(
+            om::ListType::get(registry.getElementType()),
+            SmallVector<om::evaluator::EvaluatorValuePtr>{}, cls.getLoc()));
+      } else if (paramIdx < parameters.size()) {
+        args.push_back(parameters[paramIdx++]);
+      }
+    }
+    args.append(parameters.begin() + paramIdx, parameters.end());
+    return evaluator.instantiate(name, args);
   }
 
 private:
