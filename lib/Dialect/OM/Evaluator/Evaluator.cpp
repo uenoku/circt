@@ -30,9 +30,15 @@ using namespace mlir;
 using namespace circt::om;
 
 /// The evaluator represents registry values as lists.
+// Recursively normalize nested container types.
+// NOLINTNEXTLINE(misc-no-recursion)
 static Type getRuntimeType(Type type) {
   if (auto registry = dyn_cast<RegistryType>(type))
-    return ListType::get(registry.getElementType());
+    return ListType::get(getRuntimeType(registry.getElementType()));
+  if (auto list = dyn_cast<ListType>(type))
+    return ListType::get(getRuntimeType(list.getElementType()));
+  if (auto option = dyn_cast<OptionType>(type))
+    return OptionType::get(getRuntimeType(option.getElementType()));
   return type;
 }
 
@@ -75,12 +81,12 @@ LogicalResult verifyActualParameters(ClassLike classLike,
     Type actualParamType = actualParam->getType();
     assert(actualParamType && "actualParamType must be non-null!");
 
-    if (actualParamType != formalParamType &&
-        actualParamType != getRuntimeType(formalParamType)) {
+    Type expectedParamType = getRuntimeType(formalParamType);
+    if (actualParamType != expectedParamType) {
       auto error = classLike.emitError("actual parameter for ")
                    << formalParamName << " has invalid type";
       error.attachNote() << "actual parameter: " << *actualParam;
-      error.attachNote() << "format parameter type: " << formalParamType;
+      error.attachNote() << "format parameter type: " << expectedParamType;
       return failure();
     }
   }
@@ -117,7 +123,7 @@ private:
                                              Location loc, Type type);
   /// Convert a fully evaluated option into scratch IR.
   FailureOr<Value> materializeOptionInput(evaluator::OptionValue *optionValue,
-                                          Location loc);
+                                          Location loc, Type expectedType);
   /// Convert a fully evaluated object value into scratch IR.
   FailureOr<Value> materializeObjectInput(evaluator::ObjectValue *objectValue,
                                           Location loc);
@@ -270,7 +276,7 @@ ScratchIRBuilder::materializeInput(const EvaluatorValuePtr &value, Location loc,
       })
       // NOLINTNEXTLINE(misc-no-recursion)
       .Case([&](evaluator::OptionValue *optionValue) -> FailureOr<Value> {
-        auto result = materializeOptionInput(optionValue, loc);
+        auto result = materializeOptionInput(optionValue, loc, expectedType);
         if (succeeded(result))
           importedValues[key] = *result;
         return result;
@@ -290,12 +296,13 @@ ScratchIRBuilder::materializeContainerInput(evaluator::ListValue *listValue,
   if (!listValue->isFullyEvaluated())
     return emitError(loc, "cannot import partially evaluated OM list value");
 
-  auto listType = cast<ListType>(getRuntimeType(type));
+  Type elementType = isa<RegistryType>(type)
+                         ? cast<RegistryType>(type).getElementType()
+                         : cast<ListType>(type).getElementType();
   SmallVector<Value> elementValues;
   elementValues.reserve(listValue->getElements().size());
   for (const auto &elementValue : listValue->getElements()) {
-    auto materializedElement =
-        materializeInput(elementValue, loc, listType.getElementType());
+    auto materializedElement = materializeInput(elementValue, loc, elementType);
     if (failed(materializedElement))
       return failure();
     elementValues.push_back(*materializedElement);
@@ -306,18 +313,19 @@ ScratchIRBuilder::materializeContainerInput(evaluator::ListValue *listValue,
     return RegistryCreateOp::create(builder, loc, registryType, elementValues)
         .getResult();
 
-  auto result = ListCreateOp::create(builder, loc, listType, elementValues);
+  auto result =
+      ListCreateOp::create(builder, loc, cast<ListType>(type), elementValues);
   return result.getResult();
 }
 
 FailureOr<Value>
 // NOLINTNEXTLINE(misc-no-recursion,llvm-prefer-static-over-anonymous-namespace)
 ScratchIRBuilder::materializeOptionInput(evaluator::OptionValue *optionValue,
-                                         Location loc) {
+                                         Location loc, Type expectedType) {
   if (!optionValue->isFullyEvaluated())
     return emitError(loc, "cannot import partially evaluated OM option value");
 
-  auto optionType = optionValue->getOptionType();
+  auto optionType = cast<OptionType>(expectedType);
   Value payload;
   if (optionValue->hasValue()) {
     auto materialized = materializeInput(optionValue->getValue(), loc,
@@ -954,7 +962,7 @@ circt::om::Evaluator::createUnknownValue(Type type, Location loc) {
 
   // Create an unknown value of the appropriate type by switching on the type
   auto result =
-      TypeSwitch<Type, FailureOr<EvaluatorValuePtr>>(type)
+      TypeSwitch<Type, FailureOr<EvaluatorValuePtr>>(getRuntimeType(type))
           .Case([&](ListType type) -> FailureOr<EvaluatorValuePtr> {
             // Create an empty list
             return success(std::make_shared<ListValue>(type, loc));
@@ -1173,7 +1181,8 @@ circt::om::evaluator::AttributeValue::get(Type type, LocationAttr loc) {
 
   // Lists, registries, and options use container values rather than
   // AttributeValue. Registries are represented as lists at runtime.
-  if (auto listType = dyn_cast<ListType>(getRuntimeType(type)))
+  type = getRuntimeType(type);
+  if (auto listType = dyn_cast<ListType>(type))
     return std::make_shared<evaluator::ListValue>(listType, loc);
   if (auto optionType = dyn_cast<circt::om::OptionType>(type))
     return std::make_shared<evaluator::OptionValue>(optionType, loc);
