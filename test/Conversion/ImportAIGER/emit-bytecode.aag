@@ -1,0 +1,11 @@
+// RUN: circt-translate --import-aiger --emit-bytecode %s | circt-opt | FileCheck %s
+
+// CHECK-LABEL: hw.module @aiger_top
+// CHECK: synth.aig.and_inv
+// CHECK: hw.output
+
+aag 3 2 0 1 1
+2
+4
+6
+6 4 2

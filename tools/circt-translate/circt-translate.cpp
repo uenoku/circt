@@ -13,6 +13,7 @@
 
 #include "circt/Dialect/HW/HWSymCache.h"
 #include "circt/InitAllTranslations.h"
+#include "circt/Support/Translation.h"
 #include "circt/Support/Version.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Tools/mlir-translate/MlirTranslateMain.h"
@@ -27,6 +28,7 @@ int main(int argc, char **argv) {
   // llvm/circt and not llvm/llvm-project.
   llvm::setBugReportMsg(circt::circtBugReportMsg);
 
+  circt::registerTranslationCLOptions();
   circt::registerAllTranslations();
 #ifdef CIRCT_SLANG_FRONTEND_ENABLED
   circt::registerFromVerilogTranslation();

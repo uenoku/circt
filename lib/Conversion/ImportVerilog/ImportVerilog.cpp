@@ -15,13 +15,13 @@
 #include "circt/Dialect/LLHD/LLHDPasses.h"
 #include "circt/Dialect/Moore/MoorePasses.h"
 #include "circt/Dialect/Seq/SeqPasses.h"
+#include "circt/Support/Translation.h"
 #include "circt/Transforms/Passes.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/Timing.h"
-#include "mlir/Tools/mlir-translate/Translation.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/Support/SourceMgr.h"
@@ -451,7 +451,7 @@ LogicalResult circt::preprocessVerilog(SourceMgr &sourceMgr,
 
 /// Entry point as an MLIR translation.
 void circt::registerFromVerilogTranslation() {
-  static TranslateToMLIRRegistration fromVerilog(
+  static circt::TranslateToMLIRRegistration fromVerilog(
       "import-verilog", "import Verilog or SystemVerilog",
       [](llvm::SourceMgr &sourceMgr, MLIRContext *context) {
         TimingScope ts;

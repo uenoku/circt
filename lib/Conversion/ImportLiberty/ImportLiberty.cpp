@@ -18,6 +18,7 @@
 #include "circt/Dialect/SV/SVTypes.h"
 #include "circt/Dialect/Synth/SynthAttributes.h"
 #include "circt/Dialect/Synth/SynthDialect.h"
+#include "circt/Support/Translation.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -29,7 +30,6 @@
 #include "mlir/IR/Value.h"
 #include "mlir/Support/FileUtilities.h"
 #include "mlir/Support/LogicalResult.h"
-#include "mlir/Tools/mlir-translate/Translation.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/LogicalResult.h"
@@ -1238,7 +1238,7 @@ ParseResult LibertyParser::parseExpression(Value &result, StringRef expr,
 
 namespace circt::liberty {
 void registerImportLibertyTranslation() {
-  TranslateToMLIRRegistration reg(
+  circt::TranslateToMLIRRegistration reg(
       "import-liberty", "Import Liberty file",
       [](llvm::SourceMgr &sourceMgr, MLIRContext *context) {
         ModuleOp module = ModuleOp::create(UnknownLoc::get(context));

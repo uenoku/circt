@@ -13,8 +13,8 @@ add_circt_translation_library(CIRCTImportAIGER
   CIRCTSeq
   CIRCTSupport
   CIRCTSynth
+  CIRCTTranslateSupport
   CIRCTVerif
   MLIRIR
   MLIRSupport
-  MLIRTranslateLib
 )

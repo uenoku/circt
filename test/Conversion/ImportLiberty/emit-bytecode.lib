@@ -1,0 +1,16 @@
+// RUN: circt-translate --import-liberty --emit-bytecode %s | circt-opt | FileCheck %s
+
+// CHECK: module attributes {synth.liberty.library = {args = ["test"]}}
+// CHECK: hw.module @Buffer(in %A : i1
+// CHECK: hw.output %A : i1
+library(test) {
+  cell(Buffer) {
+    pin(A) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+    }
+  }
+}

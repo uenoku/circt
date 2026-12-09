@@ -31,10 +31,10 @@ add_circt_translation_library(CIRCTImportVerilog
   CIRCTSeqTransforms
   CIRCTSupport
   CIRCTTransforms
+  CIRCTTranslateSupport
   CIRCTVerif
   MLIRFuncDialect
   MLIRSCFDialect
-  MLIRTranslateLib
   PRIVATE
   slang_slang
 )

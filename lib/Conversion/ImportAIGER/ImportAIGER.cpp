@@ -17,6 +17,7 @@
 #include "circt/Dialect/Verif/VerifDialect.h"
 #include "circt/Dialect/Verif/VerifOps.h"
 #include "circt/Support/BackedgeBuilder.h"
+#include "circt/Support/Translation.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -25,7 +26,6 @@
 #include "mlir/Support/FileUtilities.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Support/Timing.h"
-#include "mlir/Tools/mlir-translate/Translation.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -1144,7 +1144,7 @@ LogicalResult circt::aiger::importAIGER(llvm::SourceMgr &sourceMgr,
 //===----------------------------------------------------------------------===//
 
 void circt::aiger::registerImportAIGERTranslation() {
-  static mlir::TranslateToMLIRRegistration fromAIGER(
+  static circt::TranslateToMLIRRegistration fromAIGER(
       "import-aiger", "import AIGER file",
       [](llvm::SourceMgr &sourceMgr, MLIRContext *context) {
         mlir::TimingScope ts;

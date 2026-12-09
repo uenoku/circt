@@ -7,7 +7,7 @@ add_circt_translation_library(CIRCTImportLiberty
   CIRCTSV
   CIRCTSynth
   CIRCTSupport
+  CIRCTTranslateSupport
   MLIRIR
   MLIRSupport
-  MLIRTranslateLib
 )
