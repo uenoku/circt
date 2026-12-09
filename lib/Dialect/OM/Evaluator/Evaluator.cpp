@@ -12,6 +12,7 @@
 
 #include "circt/Dialect/OM/Evaluator/Evaluator.h"
 #include "circt/Dialect/OM/OMPasses.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/Location.h"
@@ -30,15 +31,12 @@ using namespace mlir;
 using namespace circt::om;
 
 /// The evaluator represents registry values as lists.
-// NOLINTNEXTLINE(misc-no-recursion)
 static Type getRuntimeType(Type type) {
-  if (auto registry = dyn_cast<RegistryType>(type))
-    return ListType::get(getRuntimeType(registry.getElementType()));
-  if (auto list = dyn_cast<ListType>(type))
-    return ListType::get(getRuntimeType(list.getElementType()));
-  if (auto option = dyn_cast<OptionType>(type))
-    return OptionType::get(getRuntimeType(option.getElementType()));
-  return type;
+  AttrTypeReplacer replacer;
+  replacer.addReplacement([](RegistryType registry) {
+    return ListType::get(registry.getElementType());
+  });
+  return replacer.replace(type);
 }
 
 namespace {
