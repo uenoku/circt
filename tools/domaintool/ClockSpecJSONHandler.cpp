@@ -132,23 +132,21 @@ getAssociationRef(om::evaluator::EvaluatorValue *association) {
 }
 
 /// Collect the slash-separated instance paths in the optional clock-gate
-/// registry. Older ClockDomain definitions do not have this field.
+/// list/registry. Older ClockDomain definitions do not have this field.
 static LogicalResult collectClockGates(om::evaluator::ObjectValue *domain,
                                        SmallVectorImpl<std::string> &gates) {
   auto *context = domain->getContext();
   auto field = StringAttr::get(context, "clockGates_out");
-  auto type = domain->getClassOp().getFieldType(field);
-  if (!type)
+  auto value = domain->getFields().lookup(field);
+  if (!value)
     return success();
 
-  // The evaluator represents registries as lists.
-  auto *list = dyn_cast_if_present<om::evaluator::ListValue>(
-      domain->getFields().lookup(field).get());
-  if (*type !=
-          om::RegistryType::get(context, om::FrozenPathType::get(context)) ||
-      !list || list->isUnknown())
+  auto *list = dyn_cast<om::evaluator::ListValue>(value.get());
+  if (!list || list->isUnknown() ||
+      list->getListType() !=
+          om::ListType::get(om::FrozenPathType::get(context)))
     return emitError(domain->getLoc(),
-                     "expected a known clockGates registry of paths");
+                     "expected a known clockGates list of paths");
 
   for (const auto &element : list->getElements()) {
     auto *path = dyn_cast<om::evaluator::PathValue>(element.get());

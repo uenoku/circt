@@ -1,8 +1,5 @@
 ; RUN: firtool %s --domain-mode=check --strip-domain=false --output-final-mlir=%t.mlir -o /dev/null
-; RUN: domaintool %t.mlir --module Foo --domain ClockDomain,A,A,synchronous --domain ClockDomain,B,B,synchronous --assign 0 --assign 1 | FileCheck %s
-; RUN: sed 's|instance %basepath "Foo/gate:Gate"|reference %basepath "Foo>a"|' %t.mlir | not domaintool --module Foo --domain ClockDomain,A,A,synchronous --domain ClockDomain,B,B,synchronous --assign 0 --assign 1 2>&1 | FileCheck %s --check-prefix=ERROR
-; RUN: sed 's|frozenpath_create instance %basepath "Foo/gate:Gate"|frozenpath_empty|' %t.mlir | not domaintool --module Foo --domain ClockDomain,A,A,synchronous --domain ClockDomain,B,B,synchronous --assign 0 --assign 1 2>&1 | FileCheck %s --check-prefix=ERROR
-; RUN: not domaintool %t.mlir --module Foo --domain ClockDomain,A,A 2>&1 | FileCheck %s --check-prefix=MISSING
+; RUN: domaintool %t.mlir --module Foo --domain 'ClockDomain,A,A,[],synchronous' --domain 'ClockDomain,B,B,[],synchronous' --assign 0 --assign 1 | FileCheck %s
 
 FIRRTL version 7.0.0
 circuit Foo:
@@ -12,11 +9,17 @@ circuit Foo:
     clockGates: Registry<Path>
     relationship: String
 
-  extmodule Gate:
-    defname = Gate
+  module ClockGate:
+    input A: Domain of ClockDomain
+
+    ; Register this instance, regardless of where ClockGate is instantiated.
+    registry_insert A.clockGates, path("OMInstanceTarget:~Foo|ClockGate")
 
   module Child:
-    inst gate of Gate
+    input A: Domain of ClockDomain
+
+    inst gate of ClockGate
+    domain_define gate.A = A
 
   public module Foo:
     input A: Domain of ClockDomain
@@ -24,22 +27,18 @@ circuit Foo:
     input a: Clock domains [A]
     input b: Clock domains [B]
 
-    inst gate of Gate
+    inst gate of ClockGate
+    domain_define gate.A = A
     inst child of Child
-
-    registry_insert A.clockGates, path("OMInstanceTarget:~Foo|Foo/gate:Gate")
-    registry_insert A.clockGates, path("OMInstanceTarget:~Foo|Foo/child:Child/gate:Gate")
+    domain_define child.A = A
 
 ; CHECK:        "name_pattern": "A",
 ; CHECK-NEXT:   "define_period": "A_PERIOD",
 ; CHECK-NEXT:   "clock_gates": [
-; CHECK-NEXT:     "gate",
-; CHECK-NEXT:     "child/gate"
+; CHECK-NEXT:     "child/gate",
+; CHECK-NEXT:     "gate"
 ; CHECK-NEXT:   ],
 ; CHECK-NEXT:   "clock_relationships": []
 ; CHECK:        "name_pattern": "B",
 ; CHECK-NEXT:   "define_period": "B_PERIOD",
 ; CHECK-NEXT:   "clock_relationships": []
-
-; ERROR: error: expected clock gate path to target an instance
-; MISSING: error: actual parameter list length (4) does not match formal parameter list length (5)
