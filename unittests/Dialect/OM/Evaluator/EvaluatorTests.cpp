@@ -1099,7 +1099,6 @@ TEST_F(EvaluatorTests, NestedRegistryInputs) {
   auto optVal =
       std::make_shared<evaluator::OptionValue>(optOfListType, inner, loc);
 
-  // Nested registries are represented as nested lists at runtime.
   auto result = evaluator.instantiate(StringAttr::get(&context, "Nested"),
                                       {outerList, outerList, optVal});
   ASSERT_TRUE(succeeded(result));

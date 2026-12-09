@@ -30,7 +30,6 @@ using namespace mlir;
 using namespace circt::om;
 
 /// The evaluator represents registry values as lists.
-// Recursively normalize nested container types.
 // NOLINTNEXTLINE(misc-no-recursion)
 static Type getRuntimeType(Type type) {
   if (auto registry = dyn_cast<RegistryType>(type))

@@ -131,8 +131,7 @@ getAssociationRef(om::evaluator::EvaluatorValue *association) {
   return path->getRef();
 }
 
-/// Collect the slash-separated instance paths in the optional clock-gate
-/// list/registry. Older ClockDomain definitions do not have this field.
+/// Collect slash-separated instance paths from the optional clockGates field.
 static LogicalResult collectClockGates(om::evaluator::ObjectValue *domain,
                                        SmallVectorImpl<std::string> &gates) {
   auto *context = domain->getContext();

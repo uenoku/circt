@@ -50,8 +50,7 @@ cl::opt<std::string> inputFilename{cl::Positional, cl::desc("<input file>"),
 cl::list<std::string> domains{
     "domain",
     cl::desc("a domain name to instantiate and arguments to instantiate it, "
-             "e.g., '--domain ClockDomain,clockA,42'. List and registry "
-             "parameters are automatically initialized to empty containers."),
+             "e.g., '--domain ClockDomain,clockA,42'"),
     cl::Prefix, cl::cat(cat)};
 cl::list<std::string> assign{
     "assign",
@@ -84,8 +83,7 @@ cl::opt<bool> splitInputFile("split-input-file",
 ///     parameter := integer | string
 ///     domain := name { `,` parameter }
 ///
-/// List and registry parameters are automatically initialized to empty
-/// containers and omitted from the command line.
+/// Lists and registries default to empty and are omitted from the command line.
 ///
 /// By example, the following would create a `ClockDomain` domain with
 /// parameters "Foo" and 42:
@@ -134,7 +132,7 @@ public:
     if (!cls)
       return evaluator.getModule().emitError("unknown class name ") << name;
 
-    // Supply empty containers without consuming command-line parameters.
+    // Fill containers without consuming arguments.
     SmallVector<om::evaluator::EvaluatorValuePtr> args;
     size_t paramIndex = 0;
     for (auto type : cls.getBodyBlock()->getArgumentTypes()) {
@@ -146,7 +144,7 @@ public:
         args.push_back(parameters[paramIndex++]);
       }
     }
-    // Preserve extra parameters so the evaluator can diagnose arity mismatches.
+    // Keep extra arguments for arity checking.
     args.append(parameters.begin() + paramIndex, parameters.end());
     return evaluator.instantiate(name, args);
   }

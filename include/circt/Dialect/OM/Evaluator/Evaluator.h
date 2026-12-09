@@ -352,7 +352,7 @@ public:
   /// Get the Module this Evaluator is built from.
   mlir::ModuleOp getModule();
 
-  /// Get the symbol table for the module this Evaluator is built from.
+  /// Get the module's symbol table.
   const SymbolTable &getSymbolTable() const { return symbolTable; }
 
   FailureOr<evaluator::EvaluatorValuePtr>

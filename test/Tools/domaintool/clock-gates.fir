@@ -12,7 +12,7 @@ circuit Foo:
   module ClockGate:
     input A: Domain of ClockDomain
 
-    ; Register this instance, regardless of where ClockGate is instantiated.
+    ; Register this instance.
     registry_insert A.clockGates, path("OMInstanceTarget:~Foo|ClockGate")
 
   module Child:
