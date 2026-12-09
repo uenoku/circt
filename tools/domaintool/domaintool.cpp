@@ -50,8 +50,8 @@ cl::opt<std::string> inputFilename{cl::Positional, cl::desc("<input file>"),
 cl::list<std::string> domains{
     "domain",
     cl::desc("a domain name to instantiate and arguments to instantiate it, "
-             "e.g., '--domain ClockDomain,clockA,42'. Use '[]' for an empty "
-             "list or registry."),
+             "e.g., '--domain ClockDomain,clockA,42'. List and registry "
+             "parameters are automatically initialized to empty containers."),
     cl::Prefix, cl::cat(cat)};
 cl::list<std::string> assign{
     "assign",
@@ -81,8 +81,11 @@ cl::opt<bool> splitInputFile("split-input-file",
 ///
 /// The format for a domain is very simple:
 ///
-///     parameter := integer | `[]` | string
+///     parameter := integer | string
 ///     domain := name { `,` parameter }
+///
+/// List and registry parameters are automatically initialized to empty
+/// containers and omitted from the command line.
 ///
 /// By example, the following would create a `ClockDomain` domain with
 /// parameters "Foo" and 42:
@@ -129,26 +132,22 @@ public:
   instantiate(om::Evaluator &evaluator) {
     auto cls = evaluator.getSymbolTable().lookup<om::ClassLike>(name);
     if (!cls)
-      return evaluator.instantiate(name, parameters);
+      return evaluator.getModule().emitError("unknown class name ") << name;
 
-    // Resolve empty containers using the formal parameter types. Keep '[]' as
-    // a string when the corresponding parameter is not a container.
-    auto args = parameters;
-    for (auto [arg, type] :
-         llvm::zip(args, cls.getBodyBlock()->getArgumentTypes())) {
-      auto listType = dyn_cast<om::ListType>(type);
-      if (auto registry = dyn_cast<om::RegistryType>(type))
-        listType = om::ListType::get(registry.getElementType());
-      if (!listType)
-        continue;
-
-      auto *value = dyn_cast<om::evaluator::AttributeValue>(arg.get());
-      auto str = value ? dyn_cast<StringAttr>(value->getAttr()) : StringAttr{};
-      if (str && str.getValue() == "[]")
-        arg = std::make_shared<om::evaluator::ListValue>(
-            listType, SmallVector<om::evaluator::EvaluatorValuePtr>{},
-            cls.getLoc());
+    // Supply empty containers without consuming command-line parameters.
+    SmallVector<om::evaluator::EvaluatorValuePtr> args;
+    size_t paramIndex = 0;
+    for (auto type : cls.getBodyBlock()->getArgumentTypes()) {
+      if (isa<om::ListType, om::RegistryType>(type)) {
+        auto value = om::evaluator::AttributeValue::get(type, cls.getLoc());
+        cast<om::evaluator::ListValue>(value.get())->setElements({});
+        args.push_back(std::move(value));
+      } else if (paramIndex < parameters.size()) {
+        args.push_back(parameters[paramIndex++]);
+      }
     }
+    // Preserve extra parameters so the evaluator can diagnose arity mismatches.
+    args.append(parameters.begin() + paramIndex, parameters.end());
     return evaluator.instantiate(name, args);
   }
 
@@ -217,10 +216,8 @@ LogicalResult DomainTool::processSourceMgr(llvm::SourceMgr &sourceMgr) {
 
   // Look up the class to get formal parameter types for creating unknown values
   auto classOp = evaluator.getSymbolTable().lookup<om::ClassLike>(className);
-  if (!classOp) {
-    llvm::errs() << "unable to find class '" << className.getValue() << "'\n";
-    return failure();
-  }
+  if (!classOp)
+    return moduleOp->emitError("unknown class name ") << className;
 
   // Parse the -assign options to build a list of domain indices for each
   // domain type.

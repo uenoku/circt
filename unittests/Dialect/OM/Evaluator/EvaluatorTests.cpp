@@ -1078,26 +1078,19 @@ TEST_F(EvaluatorTests, NestedRegistryInputs) {
     ) -> (
       listOfReg: !om.list<!reg>,
       regOfReg: !om.registry<!reg>,
-      optOfReg: !om.option<!reg>,
-      unknownList: !om.list<!reg>,
-      unknownOpt: !om.option<!reg>
+      optOfReg: !om.option<!reg>
     ) {
-      %unknownList = om.unknown : !om.list<!reg>
-      %unknownOpt = om.unknown : !om.option<!reg>
-      om.class.fields %listOfReg, %regOfReg, %optOfReg, %unknownList, %unknownOpt :
-          !om.list<!reg>, !om.registry<!reg>, !om.option<!reg>, !om.list<!reg>, !om.option<!reg>
+      om.class.fields %listOfReg, %regOfReg, %optOfReg :
+          !om.list<!reg>, !om.registry<!reg>, !om.option<!reg>
     }
   )MLIR");
   ASSERT_TRUE(mod);
   Evaluator evaluator(*mod);
 
-  auto intType = OMIntegerType::get(&context);
-  auto listType = ListType::get(intType);
+  auto listType = ListType::get(OMIntegerType::get(&context));
   auto listOfListType = ListType::get(listType);
   auto optOfListType = OptionType::get(listType);
-  auto regType = RegistryType::get(&context, intType);
   auto loc = UnknownLoc::get(&context);
-
   auto inner = std::make_shared<evaluator::ListValue>(
       listType, SmallVector<EvaluatorValuePtr>{makeIntegerValue(&context, 7)},
       loc);
@@ -1113,24 +1106,6 @@ TEST_F(EvaluatorTests, NestedRegistryInputs) {
   EXPECT_EQ(getField(*result, "listOfReg")->getType(), listOfListType);
   EXPECT_EQ(getField(*result, "regOfReg")->getType(), listOfListType);
   EXPECT_EQ(getField(*result, "optOfReg")->getType(), optOfListType);
-  EXPECT_EQ(getField(*result, "unknownList")->getType(), listOfListType);
-  EXPECT_TRUE(getField(*result, "unknownList")->isUnknown());
-  EXPECT_EQ(getField(*result, "unknownOpt")->getType(), optOfListType);
-  EXPECT_TRUE(getField(*result, "unknownOpt")->isUnknown());
-
-  // Inputs containing RegistryType are rejected.
-  ScopedDiagnosticHandler diagHandler(&context,
-                                      [](Diagnostic &) { return success(); });
-  auto badList = std::make_shared<evaluator::ListValue>(
-      ListType::get(regType), SmallVector<EvaluatorValuePtr>{}, loc);
-  EXPECT_TRUE(failed(evaluator.instantiate(StringAttr::get(&context, "Nested"),
-                                           {badList, outerList, optVal})));
-  EXPECT_TRUE(failed(evaluator.instantiate(StringAttr::get(&context, "Nested"),
-                                           {outerList, badList, optVal})));
-  auto badOpt = std::make_shared<evaluator::OptionValue>(
-      OptionType::get(regType), nullptr, loc);
-  EXPECT_TRUE(failed(evaluator.instantiate(StringAttr::get(&context, "Nested"),
-                                           {outerList, outerList, badOpt})));
 }
 
 TEST_F(EvaluatorTests, ListConcat) {

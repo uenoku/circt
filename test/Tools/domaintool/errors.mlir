@@ -105,3 +105,9 @@ om.class @TwoClocks_Class(
 // RUN: not domaintool --module OneClock --domain ClockDomain,A,10 --assign 5 %s 2>&1 | FileCheck %s --check-prefix=OUT_OF_RANGE
 
 // OUT_OF_RANGE: unable to assign domain '5' because it is larger than the number of domains provided, '1'
+
+// RUN: not domaintool --module OneClock --domain MissingDomain %s 2>&1 | FileCheck %s --check-prefix=UNKNOWN_DOMAIN
+// UNKNOWN_DOMAIN: error: unknown class name "MissingDomain"
+
+// RUN: not domaintool --module MissingModule %s 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MODULE
+// UNKNOWN_MODULE: error: unknown class name "MissingModule_Class"

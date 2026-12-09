@@ -1,5 +1,5 @@
 ; RUN: firtool %s --domain-mode=check --strip-domain=false --output-final-mlir=%t.mlir -o /dev/null
-; RUN: domaintool %t.mlir --module Foo --domain 'ClockDomain,A,A,[],synchronous' --domain 'ClockDomain,B,B,[],synchronous' --assign 0 --assign 1 | FileCheck %s
+; RUN: domaintool %t.mlir --module Foo --domain ClockDomain,A,A,synchronous --domain ClockDomain,B,B,synchronous --assign 0 --assign 1 | FileCheck %s
 
 FIRRTL version 7.0.0
 circuit Foo:
