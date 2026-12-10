@@ -692,6 +692,32 @@ firrtl.circuit "Properties"   {
 
 // -----
 
+firrtl.circuit "DomainCycle" {
+  firrtl.domain @ClockDomain [#firrtl.domain.field<"name", !firrtl.string>]
+  // expected-error @below {{detected combinational cycle in a FIRRTL module, sample path: DomainCycle.{D <- ... <- D}}}
+  firrtl.module @DomainCycle(out %D: !firrtl.domain<@ClockDomain(name: !firrtl.string)>) {
+    %name = firrtl.domain.subfield %D[name] : !firrtl.domain<@ClockDomain(name: !firrtl.string)>
+    %created = firrtl.domain.create(%name) : !firrtl.domain<@ClockDomain(name: !firrtl.string)>
+    firrtl.domain.define %D, %created : !firrtl.domain<@ClockDomain(name: !firrtl.string)>
+  }
+}
+
+// -----
+
+firrtl.circuit "DomainInstanceCycle" {
+  firrtl.domain @D
+  firrtl.module @Child(in %input: !firrtl.domain<@D()>, out %output: !firrtl.domain<@D()>) {
+    firrtl.domain.define %output, %input : !firrtl.domain<@D()>
+  }
+  // expected-error @below {{detected combinational cycle in a FIRRTL module, sample path: DomainInstanceCycle.{child.input <- child.output <- child.input}}}
+  firrtl.module @DomainInstanceCycle() {
+    %input, %output = firrtl.instance child @Child(in input: !firrtl.domain<@D()>, out output: !firrtl.domain<@D()>)
+    firrtl.domain.define %input, %output : !firrtl.domain<@D()>
+  }
+}
+
+// -----
+
 firrtl.circuit "hasnoloops"   {
   firrtl.module @thru(in %clk: !firrtl.clock, in %in1: !firrtl.uint<1>, in %in2: !firrtl.uint<1>, out %out1: !firrtl.uint<1>, out %out2: !firrtl.uint<1>) {
     %a, %w_ref = firrtl.wire forceable : !firrtl.uint<1>, !firrtl.rwprobe<uint<1>>

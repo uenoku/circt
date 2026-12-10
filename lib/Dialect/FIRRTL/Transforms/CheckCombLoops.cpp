@@ -18,7 +18,7 @@
 // edge exists from a source node to a desination node if the source drives the
 // destination..
 // Algorithm to construct the connectivity graph.
-// 1. Traverse each module in the Instance Graph bottom up.
+// 1. Traverse each module and class in the Instance Graph bottom up.
 // 2. Preprocess step: Construct the circt connectivity directed graph.
 // Perform a dataflow analysis, on the domain of FieldRefs. Interpret each
 // operation, to record the values that can potentially drive another value.
@@ -26,8 +26,8 @@
 // the source to the sink.
 // 3. Perform a DFS traversal on the graph, to detect combinational loops and
 // paths between ports.
-// 4. Inline the combinational paths discovered in each module to its instance
-// and continue the analysis through the instance graph.
+// 4. Inline the combinational paths discovered in each module or class to its
+// instances and continue the analysis through the instance graph.
 //===----------------------------------------------------------------------===//
 
 #include "circt/Dialect/FIRRTL/CHIRRTLDialect.h"
@@ -68,7 +68,7 @@ class DiscoverLoops {
 
 public:
   DiscoverLoops(
-      FModuleOp module, InstanceGraph &instanceGraph,
+      FModuleLike module, InstanceGraph &instanceGraph,
       const DenseMap<FModuleLike, DrivenBysMapType> &otherModulePortPaths,
       DrivenBysMapType &thisModulePortPaths)
       : module(module), instanceGraph(instanceGraph),
@@ -80,13 +80,20 @@ public:
     return dfsTraverse(drivenBy);
   }
 
-  void constructConnectivityGraph(FModuleOp module) {
+  void constructConnectivityGraph(FModuleLike module) {
     LLVM_DEBUG(llvm::dbgs() << "\n Module :" << module.getName());
 
-    // ALl the module output ports must be added as the initial nodes.
-    for (auto port : module.getArguments()) {
+    // All output ports must be added as the initial nodes, including property
+    // ports and the fields of class-typed ports.
+    for (auto port : module->getRegion(0).getArguments()) {
       if (module.getPortDirection(port.getArgNumber()) != Direction::Out)
         continue;
+      if (!getBaseType(port.getType())) {
+        recordPropertyFields(port.getType(), [&](uint64_t fieldID) {
+          getOrAddNode(FieldRef(port, fieldID));
+        });
+        continue;
+      }
       walkGroundTypes(cast<FIRRTLType>(port.getType()),
                       [&](uint64_t index, FIRRTLBaseType t, auto isFlip) {
                         getOrAddNode(FieldRef(port, index));
@@ -127,6 +134,29 @@ public:
           })
           .Case<RefForceOp, RefForceInitialOp>(
               [&](auto ref) { handleRefForce(ref.getDest(), ref.getSrc()); })
+          .Case<ObjectOp>([&](auto object) { handleObject(object); })
+          .Case<ObjectCreateOp>([&](auto object) {
+            auto type = object.getType();
+            unsigned inputIndex = 0;
+            for (auto [index, element] : llvm::enumerate(type.getElements())) {
+              if (element.direction != Direction::In)
+                continue;
+              auto input = object.getInputs()[inputIndex++];
+              auto src = getFieldRefFromValue(input);
+              FieldRef dest(object.getResult(), type.getFieldID(index));
+              recordPropertyFields(element.type, [&](uint64_t fieldID) {
+                addDrivenBy(dest.getSubField(fieldID),
+                            src.getSubField(fieldID));
+              });
+            }
+            handleObject(object);
+          })
+          .Case<ObjectSubfieldOp>([&](auto sub) {
+            recordValueRefersToFieldRef(
+                sub.getInput(),
+                sub.getInput().getType().getFieldID(sub.getIndex()),
+                sub.getResult());
+          })
           .Case<InstanceOp>([&](auto inst) { handleInstanceOp(inst); })
           .Case<InstanceChoiceOp>(
               [&](auto inst) { handleInstanceChoiceOp(inst); })
@@ -243,11 +273,15 @@ public:
     auto dstValType = getBaseType(dstVal.getType());
     auto srcValType = getBaseType(srcVal.getType());
 
-    // Handle Properties.
-    if (!(srcValType && dstValType))
-      return addDrivenBy({dstVal, 0}, {srcVal, 0});
-
     auto addDef = [&](FieldRef dst, FieldRef src) {
+      // Properties can also be object fields. Use their canonical FieldRefs,
+      // and copy fields as well as the reference when assigning class values.
+      if (!(srcValType && dstValType)) {
+        recordPropertyFields(dstVal.getType(), [&](uint64_t fieldID) {
+          addDrivenBy(dst.getSubField(fieldID), src.getSubField(fieldID));
+        });
+        return;
+      }
       // If the dstVal and srcVal are aggregate types, then record the dataflow
       // between each individual ground type. This is equivalent to flattening
       // the type to ensure all the contained FieldRefs are also recorded.
@@ -428,6 +462,39 @@ public:
     }
   }
 
+  // Record a property value and, for class references, each of its fields.
+  // Field zero denotes object identity, which does not depend on the inputs
+  // used to initialize an object. Keeping it separate permits self-references
+  // and mutually referencing objects without introducing spurious cycles.
+  static void recordPropertyFields(Type type,
+                                   llvm::function_ref<void(uint64_t)> fn) {
+    auto classType = dyn_cast<ClassType>(type);
+    uint64_t maxFieldID = classType ? classType.getMaxFieldID() : 0;
+    for (uint64_t fieldID = 0; fieldID <= maxFieldID; ++fieldID)
+      fn(fieldID);
+  }
+
+  // Instantiate the class's port dependencies on the corresponding object
+  // fields. The same summary is used for both object construction operations.
+  void handleObject(FObjectLike object) {
+    auto *node = instanceGraph.lookup(object.getClassNameAttr());
+    auto klass = dyn_cast<ClassOp>(*node->getModule());
+    if (!klass)
+      return;
+    auto paths = modulePortPaths.find(klass);
+    if (paths == modulePortPaths.end())
+      return;
+    auto type = object.getClassType();
+    auto getObjectField = [&](FieldRef port) {
+      auto arg = cast<BlockArgument>(port.getValue());
+      return FieldRef(object.getResult(),
+                      type.getFieldID(arg.getArgNumber()) + port.getFieldID());
+    };
+    for (const auto &[dest, sources] : paths->second)
+      for (auto source : sources)
+        addDrivenBy(getObjectField(dest), getObjectField(source));
+  }
+
   // Check the referenced module paths and add input ports as the drivers for
   // the corresponding output port. The granularity of the connectivity
   // relations is per field.
@@ -566,7 +633,10 @@ public:
 
   void reportLoopFound(SmallVectorImpl<FieldRef> &path, Location loc) {
     auto errorDiag = mlir::emitError(
-        module.getLoc(), "detected combinational cycle in a FIRRTL module");
+        module.getLoc(),
+        isa<ClassOp>(module)
+            ? "detected combinational cycle in a FIRRTL class"
+            : "detected combinational cycle in a FIRRTL module");
     // Find a value we can name
     std::string firstName;
     FieldRef *it = llvm::find_if(path, [&](FieldRef v) {
@@ -685,14 +755,14 @@ public:
   }
 
 private:
-  FModuleOp module;
+  FModuleLike module;
   InstanceGraph &instanceGraph;
 
   /// Map of values to the set of all FieldRefs (same base) that this may be
   /// directly derived from through indexing operations.
   DenseMap<Value, SmallVector<FieldRef>> valToFieldRefs;
-  /// Comb paths that exist between module ports. This is maintained across
-  /// modules.
+  /// Comb paths that exist between module or class ports. This is maintained
+  /// across modules and classes.
   const DenseMap<FModuleLike, DrivenBysMapType> &modulePortPaths;
   /// The comb paths between the ports of this module. This is the final
   /// output of this intra-procedural analysis, that is used to construct the
@@ -715,9 +785,9 @@ private:
   llvm::EquivalenceClasses<unsigned> rwProbeClasses;
 };
 
-/// This pass constructs a local graph for each module to detect
-/// combinational cycles. To capture the cross-module combinational cycles,
-/// this pass inlines the combinational paths between IOs of its
+/// This pass constructs a local graph for each module and class to detect
+/// combinational cycles. To capture inter-instance combinational cycles,
+/// this pass inlines the combinational paths between ports of its
 /// subinstances into a subgraph and encodes them in `modulePortPaths`.
 class CheckCombLoopsPass
     : public circt::firrtl::impl::CheckCombLoopsBase<CheckCombLoopsPass> {
@@ -726,11 +796,12 @@ public:
     auto &instanceGraph = getAnalysis<InstanceGraph>();
     DenseMap<FModuleLike, DrivenBysMapType> modulePortPaths;
 
-    // Traverse modules in a post order to make sure the combinational paths
-    // between IOs of a module have been detected and recorded in
-    // `modulePortPaths` before we handle its parent modules.
+    // Traverse modules and classes in post order to make sure their port paths
+    // have been detected and recorded in `modulePortPaths` before we handle
+    // their parent modules or classes.
     for (auto *igNode : llvm::post_order<InstanceGraph *>(&instanceGraph)) {
-      if (auto module = dyn_cast<FModuleOp>(*igNode->getModule())) {
+      if (isa<FModuleOp, ClassOp>(*igNode->getModule())) {
+        auto module = cast<FModuleLike>(*igNode->getModule());
         DiscoverLoops rdf(module, instanceGraph, modulePortPaths,
                           modulePortPaths[module]);
         if (rdf.processModule().failed()) {
