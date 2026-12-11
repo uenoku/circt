@@ -111,29 +111,9 @@ struct SubExprInfo {
   /// The signedness of the expression.
   SubExprSignResult signedness;
 
-  /// True if the emitted expression ends with an escaped identifier that
-  /// requires whitespace before any immediately following non-whitespace token.
-  bool endsWithEscapedId;
-
-  SubExprInfo(VerilogPrecedence precedence, SubExprSignResult signedness,
-              bool endsWithEscapedId = false)
-      : precedence(precedence), signedness(signedness),
-        endsWithEscapedId(endsWithEscapedId) {}
+  SubExprInfo(VerilogPrecedence precedence, SubExprSignResult signedness)
+      : precedence(precedence), signedness(signedness) {}
 };
-
-/// Token requesting termination of an escaped identifier that ends text which
-/// was printed as a single token together with other text, e.g. a parameter
-/// expression `1 + \N`. It is a non-breaking single space, which is also valid
-/// if passed straight to the PrettyPrinter, as break spaces are only printed
-/// before following text.
-static BreakToken getEscapedIdTerminator() {
-  return BreakToken(1, 0, /*neverbreak=*/true);
-}
-
-static bool isEscapedIdTerminator(const Token &t) {
-  auto *b = dyn_cast<BreakToken>(&t);
-  return b && b->neverbreak() && b->spaces() == 1;
-}
 
 /// Print \p name to \p os, followed by the terminating space required by
 /// IEEE 1800 if it ends with an escaped identifier. Use this when a name is
@@ -1056,13 +1036,12 @@ namespace {
 ///
 /// IEEE 1800 requires an escaped identifier to be terminated by whitespace.
 /// Names are emitted as their own tokens, so after a string token that is an
-/// escaped identifier (or an explicit `getEscapedIdTerminator()`), this makes
-/// sure whitespace precedes the next non-whitespace text: a following string
-/// gets a leading space and a following zero-width break becomes a single-space
-/// break. Nothing is added if whitespace or a line break follows anyway, so
-/// this never produces double or trailing spaces. An explicit `PP::neverbreak`
-/// suppresses the terminator; this is used for verbatim text, which must be
-/// emitted unchanged.
+/// escaped identifier, this makes sure whitespace precedes the next
+/// non-whitespace text: a following string gets a leading space and a following
+/// zero-width break becomes a single-space break. Nothing is added if
+/// whitespace or a line break follows anyway, so this never produces double or
+/// trailing spaces. An explicit `PP::neverbreak` suppresses the terminator;
+/// this is used for verbatim text, which must be emitted unchanged.
 class VerilogPrettyPrinter {
 public:
   VerilogPrettyPrinter(llvm::raw_ostream &os, uint32_t margin)
@@ -1091,16 +1070,6 @@ public:
     pp.eof();
   }
 
-  /// Flush tokens buffered in \p buffer through this printer.
-  void flush(BufferingPP &buffer) {
-    addTokens(buffer.tokens);
-    buffer.tokens.clear();
-    if (buffer.hasEOF) {
-      eof();
-      buffer.hasEOF = false;
-    }
-  }
-
   void setListener(PrettyPrinter::Listener *newListener) {
     pp.setListener(newListener);
   }
@@ -1110,10 +1079,6 @@ private:
   /// Append \p t to \p out, preceded by escaped identifier termination if
   /// needed.
   void process(Token t, SmallVectorImpl<Token> &out) {
-    if (isEscapedIdTerminator(t)) {
-      pendingEscapedIdTerminator = true;
-      return;
-    }
     if (pendingEscapedIdTerminator) {
       if (auto *s = dyn_cast<StringToken>(&t)) {
         if (!s->text().empty()) {
@@ -1659,28 +1624,12 @@ public:
   //===--------------------------------------------------------------------===//
   // Methods for formatting parameters.
 
-  /// Prints a parameter attribute expression in a Verilog compatible way to the
-  /// specified stream.  This returns the precedence of the generated string.
-  SubExprInfo printParamValue(Attribute value, raw_ostream &os,
-                              function_ref<InFlightDiagnostic()> emitError);
-
-  SubExprInfo printParamValue(Attribute value, raw_ostream &os,
-                              VerilogPrecedence parenthesizeIfLooserThan,
-                              function_ref<InFlightDiagnostic()> emitError);
-
-  /// Emit a parameter attribute expression as a single token, terminating a
-  /// trailing escaped identifier.
+  /// Emit a parameter attribute expression with identifiers as separate tokens
+  /// so the Verilog pretty printer can terminate escaped names as needed.
   template <typename PPS>
   SubExprInfo emitParamValue(PPS &ps, Attribute value,
                              VerilogPrecedence parenthesizeIfLooserThan,
-                             function_ref<InFlightDiagnostic()> emitError) {
-    auto info = ps.invokeWithStringOS([&](auto &os) {
-      return printParamValue(value, os, parenthesizeIfLooserThan, emitError);
-    });
-    if (info.endsWithEscapedId)
-      ps << getEscapedIdTerminator();
-    return info;
-  }
+                             function_ref<InFlightDiagnostic()> emitError);
 
   template <typename PPS>
   SubExprInfo emitParamValue(PPS &ps, Attribute value,
@@ -1874,17 +1823,20 @@ static void emitDim(Attribute width, raw_ostream &os, Location loc,
       getIntAttr(loc.getContext(), typedAttr.getType(),
                  APInt(typedAttr.getType().getIntOrFloatBitWidth(), -1L, true));
   width = ParamExprAttr::get(PEO::Add, typedAttr, negOne);
-  os << '[';
+  // Use the same token-based emitter as other parameter expressions, without
+  // wrapping. Include the closing punctuation to terminate escaped names.
+  TokenStringSaver saver;
+  VerilogPrettyPrinter pp(os, /*margin=*/0);
+  TokenStream<VerilogPrettyPrinter> ps(pp, saver);
+  ps << "[";
   if (!downTo)
-    os << "0:";
-  auto info = emitter.printParamValue(width, os, [loc, &emitter]() {
+    ps << "0:";
+  emitter.emitParamValue(ps, width, [loc, &emitter]() {
     return emitter.emitError(loc, "invalid parameter in type");
   });
-  if (info.endsWithEscapedId)
-    os << ' ';
   if (downTo)
-    os << ":0";
-  os << ']';
+    ps << ":0";
+  ps << "]" << PP::eof;
 }
 
 /// Emit a list of packed dimensions.
@@ -2194,71 +2146,66 @@ void ModuleEmitter::printUnpackedTypePostfix(Type type, raw_ostream &os) {
 //===----------------------------------------------------------------------===//
 // Methods for formatting parameters.
 
-/// Prints a parameter attribute expression in a Verilog compatible way to the
-/// specified stream.  This returns the precedence of the generated string.
-SubExprInfo
-ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
-                               function_ref<InFlightDiagnostic()> emitError) {
-  return printParamValue(value, os, VerilogPrecedence::LowestPrecedence,
-                         emitError);
-}
-
-/// Helper that prints a parameter constant value in a Verilog compatible way.
-/// This returns the precedence of the generated string.
+/// Emit a parameter constant value in a Verilog compatible way.
 // NOLINTBEGIN(misc-no-recursion)
+template <typename PPS>
 SubExprInfo
-ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
-                               VerilogPrecedence parenthesizeIfLooserThan,
-                               function_ref<InFlightDiagnostic()> emitError) {
+ModuleEmitter::emitParamValue(PPS &ps, Attribute value,
+                              VerilogPrecedence parenthesizeIfLooserThan,
+                              function_ref<InFlightDiagnostic()> emitError) {
   if (auto intAttr = dyn_cast<IntegerAttr>(value)) {
     IntegerType intTy = cast<IntegerType>(intAttr.getType());
     APInt value = intAttr.getValue();
 
-    // We omit the width specifier if the value is <= 32-bits in size, which
-    // makes this more compatible with unknown width extmodules.
-    if (intTy.getWidth() > 32) {
-      // Sign comes out before any width specifier.
-      if (value.isNegative() && (intTy.isSigned() || intTy.isSignless())) {
-        os << '-';
-        value = -value;
+    ps.invokeWithStringOS([&](auto &os) {
+      // We omit the width specifier if the value is <= 32-bits in size, which
+      // makes this more compatible with unknown width extmodules.
+      if (intTy.getWidth() > 32) {
+        // Sign comes out before any width specifier.
+        if (value.isNegative() && (intTy.isSigned() || intTy.isSignless())) {
+          os << '-';
+          value = -value;
+        }
+        if (intTy.isSigned())
+          os << intTy.getWidth() << "'sd";
+        else
+          os << intTy.getWidth() << "'d";
       }
-      if (intTy.isSigned())
-        os << intTy.getWidth() << "'sd";
-      else
-        os << intTy.getWidth() << "'d";
-    }
-    value.print(os, intTy.isSigned());
+      value.print(os, intTy.isSigned());
+    });
     return {Symbol, intTy.isSigned() ? IsSigned : IsUnsigned};
   }
   if (auto strAttr = dyn_cast<StringAttr>(value)) {
-    os << '"';
-    os.write_escaped(strAttr.getValue());
-    os << '"';
+    ps.writeQuotedEscaped(strAttr.getValue());
     return {Symbol, IsUnsigned};
   }
   if (auto fpAttr = dyn_cast<FloatAttr>(value)) {
     // TODO: relying on float printing to be precise is not a good idea.
-    os << fpAttr.getValueAsDouble();
+    ps.addAsString(fpAttr.getValueAsDouble());
     return {Symbol, IsUnsigned};
   }
   if (auto verbatimParam = dyn_cast<ParamVerbatimAttr>(value)) {
-    os << verbatimParam.getValue().getValue();
+    auto text = verbatimParam.getValue().getValue();
+    // As with sv.verbatim, leave escaped identifier termination to the author.
+    if (!text.empty())
+      ps << PPExtString(text) << PP::neverbreak;
     return {Symbol, IsUnsigned};
   }
   if (auto parameterRef = dyn_cast<ParamDeclRefAttr>(value)) {
     // Get the name of this parameter (in case it got renamed).
     auto paramName = state.globalNames.getParameterVerilogName(
         currentModuleOp, parameterRef.getName());
-    os << paramName;
+    ps << PPExtString(paramName);
 
     // TODO: Should we support signed parameters?
-    return {Symbol, IsUnsigned, sv::isEscapedName(paramName)};
+    return {Symbol, IsUnsigned};
   }
 
   // Handle nested expressions.
   auto expr = dyn_cast<ParamExprAttr>(value);
   if (!expr) {
-    os << "<<UNKNOWN MLIRATTR: " << value << ">>";
+    ps.invokeWithStringOS(
+        [&](auto &os) { os << "<<UNKNOWN MLIRATTR: " << value << ">>"; });
     emitError() << " = " << value;
     return {LowestPrecedence, IsUnsigned};
   }
@@ -2358,25 +2305,14 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
   // This returns true if the operand is signed.
   // TODO: This could try harder to omit redundant casts like the mainline
   // expression emitter.
-  //
-  // `endsWithEscapedId` tracks whether the text printed so far ends with an
-  // escaped identifier; `print` emits the terminating whitespace if needed.
-  bool endsWithEscapedId = false;
-  auto print = [&](StringRef str) {
-    if (endsWithEscapedId && !str.empty() && !llvm::isSpace(str.front()))
-      os << ' ';
-    endsWithEscapedId = false;
-    os << str;
-  };
   auto emitOperand = [&](Attribute operand) -> bool {
     // If surrounding with signed/unsigned, inner expr doesn't need parens.
     auto subprec = operandSign.has_value() ? LowestPrecedence : subprecedence;
     if (operandSign.has_value())
-      os << (*operandSign == IsSigned ? "$signed(" : "$unsigned(");
-    auto subInfo = printParamValue(operand, os, subprec, emitError);
-    endsWithEscapedId = subInfo.endsWithEscapedId;
+      ps << (*operandSign == IsSigned ? "$signed(" : "$unsigned(");
+    auto subInfo = emitParamValue(ps, operand, subprec, emitError);
     if (operandSign.has_value()) {
-      print(")");
+      ps << ")";
       return *operandSign == IsSigned;
     }
     return subInfo.signedness == IsSigned;
@@ -2384,13 +2320,13 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
 
   // Check outer precedence, wrap in parentheses if needed.
   if (prec > parenthesizeIfLooserThan)
-    os << '(';
+    ps << "(";
 
   // Emit opening portion of the operation.
   if (hasOpenClose)
-    os << openStr;
+    ps << PPExtString(openStr);
   else if (isUnary)
-    os << operatorStr;
+    ps << PPExtString(operatorStr);
 
   bool allOperandsSigned = emitOperand(expr.getOperands()[0]);
   for (auto op : expr.getOperands().drop_front()) {
@@ -2400,7 +2336,7 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
       if (auto integer = dyn_cast<IntegerAttr>(op)) {
         const APInt &value = integer.getValue();
         if (value.isNegative() && !value.isMinSignedValue()) {
-          print(" - ");
+          ps << " - ";
           allOperandsSigned &=
               emitOperand(IntegerAttr::get(op.getType(), -value));
           continue;
@@ -2408,16 +2344,16 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
       }
     }
 
-    print(operatorStr);
+    ps << PPExtString(operatorStr);
     allOperandsSigned &= emitOperand(op);
   }
   if (hasOpenClose)
-    print(closeStr);
+    ps << PPExtString(closeStr);
   if (prec > parenthesizeIfLooserThan) {
-    print(")");
+    ps << ")";
     prec = Selection;
   }
-  return {prec, allOperandsSigned ? IsSigned : IsUnsigned, endsWithEscapedId};
+  return {prec, allOperandsSigned ? IsSigned : IsUnsigned};
 }
 // NOLINTEND(misc-no-recursion)
 
@@ -2473,7 +2409,7 @@ public:
     // constructor, but we're using the default `ExprEmitter`-scoped buffer,
     // flush it.
     if (&buffer.tokens == &localTokens)
-      state.pp.flush(buffer);
+      buffer.flush(state.pp);
   }
 
 private:
@@ -4002,7 +3938,7 @@ void PropertyEmitter::emitAssertPropertyBody(
   // constructor, but we're using the default `PropertyEmitter`-scoped buffer,
   // flush it.
   if (&buffer.tokens == &localTokens)
-    state.pp.flush(buffer);
+    buffer.flush(state.pp);
 }
 
 void PropertyEmitter::emitAssertPropertyBody(
@@ -4025,7 +3961,7 @@ void PropertyEmitter::emitAssertPropertyBody(
   // constructor, but we're using the default `PropertyEmitter`-scoped buffer,
   // flush it.
   if (&buffer.tokens == &localTokens)
-    state.pp.flush(buffer);
+    buffer.flush(state.pp);
 }
 
 EmittedProperty PropertyEmitter::emitNestedProperty(
@@ -5392,9 +5328,9 @@ LogicalResult StmtEmitter::visitSV(GenerateCaseOp op) {
       if (!isa<mlir::TypedAttr>(patternAttr))
         ps << "default";
       else
-        emitter.emitParamValue(
-            ps, patternAttr, VerilogPrecedence::LowestPrecedence,
-            [&]() { return op->emitOpError("invalid case value"); });
+        emitter.emitParamValue(ps, patternAttr, [&]() {
+          return op->emitOpError("invalid case value");
+        });
 
       StringRef legalName =
           legalizeName(cast<StringAttr>(caseNames[i]).getValue(), nextGenIds,
@@ -5427,26 +5363,24 @@ LogicalResult StmtEmitter::visitSV(GenerateForOp op) {
     emitAssignLike(
         [&]() { ps << "genvar" << PP::nbsp << PPExtString(inductionVarName); },
         [&]() {
-          emitter.emitParamValue(
-              ps, op.getLowerBound(), VerilogPrecedence::LowestPrecedence,
-              [&]() { return op->emitOpError("invalid lower bound"); });
+          emitter.emitParamValue(ps, op.getLowerBound(), [&]() {
+            return op->emitOpError("invalid lower bound");
+          });
         },
         PPExtString("="));
     ps << PP::space;
 
-    emitAssignLike(
-        [&]() { ps << PPExtString(inductionVarName); },
-        [&]() {
-          emitter.emitParamValue(
-              ps, op.getUpperBound(), VerilogPrecedence::LowestPrecedence,
-              [&]() { return op->emitOpError("invalid upper bound"); });
-        },
-        PPExtString("<"));
+    emitAssignLike([&]() { ps << PPExtString(inductionVarName); },
+                   [&]() {
+                     emitter.emitParamValue(ps, op.getUpperBound(), [&]() {
+                       return op->emitOpError("invalid upper bound");
+                     });
+                   },
+                   PPExtString("<"));
     ps << PP::space;
 
     ps << PPExtString(inductionVarName) << PP::nbsp << "+=" << PP::nbsp;
     emitter.emitParamValue(ps, op.getStep(),
-                           VerilogPrecedence::LowestPrecedence,
                            [&]() { return op->emitOpError("invalid step"); });
     ps << ") begin";
     StringRef blockName = op.getGenBlockName();
