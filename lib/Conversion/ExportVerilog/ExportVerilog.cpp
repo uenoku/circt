@@ -111,9 +111,52 @@ struct SubExprInfo {
   /// The signedness of the expression.
   SubExprSignResult signedness;
 
-  SubExprInfo(VerilogPrecedence precedence, SubExprSignResult signedness)
-      : precedence(precedence), signedness(signedness) {}
+  /// True if the emitted expression ends with an escaped identifier that
+  /// requires whitespace before any immediately following non-whitespace token.
+  bool endsWithEscapedId;
+
+  SubExprInfo(VerilogPrecedence precedence, SubExprSignResult signedness,
+              bool endsWithEscapedId = false)
+      : precedence(precedence), signedness(signedness),
+        endsWithEscapedId(endsWithEscapedId) {}
 };
+
+/// Return true if \p str ends with an IEEE 1800 escaped identifier (either as a
+/// bare identifier or the final component after `::`).
+static bool endsWithEscapedName(StringRef str) {
+  auto pos = str.rfind("::");
+  StringRef tail = pos == StringRef::npos ? str : str.drop_front(pos + 2);
+  return sv::isEscapedName(tail);
+}
+
+/// Wrapper for emitting a Verilog identifier to a TokenStream. If the
+/// identifier is an escaped identifier, emits a SpaceBeforeNonWhitespace token
+/// so that IEEE 1800 terminating whitespace is guaranteed before any
+/// immediately following non-whitespace token without adding redundant spaces
+/// or trailing whitespace.
+struct PPVerilogName {
+  StringRef str;
+  bool save = false;
+  explicit PPVerilogName(StringRef str) : str(str) {}
+  explicit PPVerilogName(const std::string &str) = delete;
+  static PPVerilogName saved(StringRef str) {
+    PPVerilogName res(str);
+    res.save = true;
+    return res;
+  }
+};
+
+template <typename PPTy>
+TokenStream<PPTy> &operator<<(TokenStream<PPTy> &ps,
+                              const PPVerilogName &name) {
+  if (name.save)
+    ps << PPSaveString(name.str);
+  else
+    ps << PPExtString(name.str);
+  if (endsWithEscapedName(name.str))
+    ps << PP::spaceBeforeNonWhitespace;
+  return ps;
+}
 
 } // end anonymous namespace
 
@@ -1296,7 +1339,7 @@ void EmitterBase::emitTextWithSubstitutions(
                 auto innerRef = cast<InnerRefAttr>(sym);
                 auto ref = state.symbolCache.getInnerDefinition(
                     innerRef.getModule(), innerRef.getName());
-                ps << namify(innerRef, ref);
+                ps << PPVerilogName(namify(innerRef, ref));
               }
             } else {
               symVerilogName = namify(sym, symOp);
@@ -1308,7 +1351,7 @@ void EmitterBase::emitTextWithSubstitutions(
           symVerilogName = namify(sym, symOp);
         }
         if (!symVerilogName.empty())
-          ps << PPExtString(symVerilogName);
+          ps << PPVerilogName(symVerilogName);
       } else {
         emitError(op, "operand " + llvm::utostr(operandNo) + " isn't valid");
         continue;
@@ -1462,8 +1505,15 @@ StringAttr ExportVerilog::inferStructuralNameForTemporary(Value expr) {
     return {};
 
   // Make sure that all temporary names start with an underscore.
-  if (addPrefixUnderScore && result.strref().front() != '_')
-    result = StringAttr::get(expr.getContext(), "_" + result.strref());
+  if (addPrefixUnderScore) {
+    if (sv::isEscapedName(result.strref())) {
+      if (result.strref()[1] != '_')
+        result = StringAttr::get(expr.getContext(),
+                                 "\\_" + result.strref().drop_front());
+    } else if (result.strref().front() != '_') {
+      result = StringAttr::get(expr.getContext(), "_" + result.strref());
+    }
+  }
 
   return result;
 }
@@ -1542,6 +1592,25 @@ public:
   SubExprInfo printParamValue(Attribute value, raw_ostream &os,
                               VerilogPrecedence parenthesizeIfLooserThan,
                               function_ref<InFlightDiagnostic()> emitError);
+
+  template <typename PPS>
+  SubExprInfo emitParamValue(PPS &ps, Attribute value,
+                             VerilogPrecedence parenthesizeIfLooserThan,
+                             function_ref<InFlightDiagnostic()> emitError) {
+    auto info = ps.invokeWithStringOS([&](auto &os) {
+      return printParamValue(value, os, parenthesizeIfLooserThan, emitError);
+    });
+    if (info.endsWithEscapedId)
+      ps << PP::spaceBeforeNonWhitespace;
+    return info;
+  }
+
+  template <typename PPS>
+  SubExprInfo emitParamValue(PPS &ps, Attribute value,
+                             function_ref<InFlightDiagnostic()> emitError) {
+    return emitParamValue(ps, value, VerilogPrecedence::LowestPrecedence,
+                          emitError);
+  }
 
   //===--------------------------------------------------------------------===//
   // Mutable state while emitting a module body.
@@ -1722,9 +1791,11 @@ static void emitDim(Attribute width, raw_ostream &os, Location loc,
   os << '[';
   if (!downTo)
     os << "0:";
-  emitter.printParamValue(width, os, [loc, &emitter]() {
+  auto info = emitter.printParamValue(width, os, [loc, &emitter]() {
     return emitter.emitError(loc, "invalid parameter in type");
   });
+  if (info.endsWithEscapedId)
+    os << ' ';
   if (downTo)
     os << ":0";
   os << ']';
@@ -1833,9 +1904,12 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
         llvm::interleaveComma(
             enumType.getFields().getAsRange<StringAttr>(), os,
             [&](auto enumerator) {
-              os << emitter.fieldNameResolver.getEnumFieldName(
+              auto fieldName = emitter.fieldNameResolver.getEnumFieldName(
                   hw::EnumFieldAttr::get(loc, enumerator, enumPrefixType),
                   emitter.currentPackage);
+              os << fieldName;
+              if (endsWithEscapedName(fieldName))
+                os << ' ';
             });
         os << "}";
         return true;
@@ -1858,7 +1932,10 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
                               /*implicitIntType=*/false,
                               /*singleBitDefaultType=*/true, emitter,
                               /*optionalAliasType=*/{}, emitAsTwoStateType);
-          os << ' ' << emitter.getVerilogStructFieldName(element.name);
+          auto fieldName = emitter.getVerilogStructFieldName(element.name);
+          os << ' ' << fieldName;
+          if (sv::isEscapedName(fieldName))
+            os << ' ';
           emitter.printUnpackedTypePostfix(element.type, os);
           os << "; ";
         }
@@ -1877,9 +1954,9 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
                "SV packed union must have known positive bitwidth");
         os << "union packed {";
         for (auto &element : unionType.getElements()) {
+          auto fieldName = emitter.getVerilogStructFieldName(element.name);
           if (isZeroBitType(element.type)) {
-            os << "/*" << emitter.getVerilogStructFieldName(element.name)
-               << ": Zero Width;*/ ";
+            os << "/*" << fieldName << ": Zero Width;*/ ";
             continue;
           }
           int64_t elementWidth = hw::getBitWidth(element.type);
@@ -1892,8 +1969,11 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
             os << " struct packed {";
             if (prePadding > 0) {
               os << (emitAsTwoStateType ? "bit" : "logic") << " ["
-                 << prePadding - 1 << ":0] "
-                 << "__pre_padding_" << element.name.getValue() << "; ";
+                 << prePadding - 1 << ":0] ";
+              if (sv::isEscapedName(fieldName))
+                os << "\\__pre_padding_" << fieldName.drop_front() << " ; ";
+              else
+                os << "__pre_padding_" << element.name.getValue() << "; ";
             }
           }
 
@@ -1902,18 +1982,25 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
               stripUnpackedTypes(element.type), os, loc, structDims,
               /*implicitIntType=*/false,
               /*singleBitDefaultType=*/true, emitter, {}, emitAsTwoStateType);
-          os << ' ' << emitter.getVerilogStructFieldName(element.name);
+          os << ' ' << fieldName;
+          if (sv::isEscapedName(fieldName))
+            os << ' ';
           emitter.printUnpackedTypePostfix(element.type, os);
           os << ";";
 
           if (needsPadding) {
             if (elementOffset > 0) {
               os << " " << (emitAsTwoStateType ? "bit" : "logic") << " ["
-                 << elementOffset - 1 << ":0] "
-                 << "__post_padding_" << element.name.getValue() << ";";
+                 << elementOffset - 1 << ":0] ";
+              if (sv::isEscapedName(fieldName))
+                os << "\\__post_padding_" << fieldName.drop_front() << " ;";
+              else
+                os << "__post_padding_" << element.name.getValue() << ";";
             }
-            os << "} " << emitter.getVerilogStructFieldName(element.name)
-               << ";";
+            os << "} " << fieldName;
+            if (sv::isEscapedName(fieldName))
+              os << ' ';
+            os << ";";
           }
         }
         os << '}';
@@ -1927,8 +2014,11 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
       .Case<InterfaceType>([](InterfaceType ifaceType) { return false; })
       .Case<ModportType>([&](ModportType modportType) {
         auto modportAttr = modportType.getModport();
-        os << modportAttr.getRootReference().getValue() << "."
-           << modportAttr.getNestedReferences().front().getValue();
+        auto ifaceName = modportAttr.getRootReference().getValue();
+        os << ifaceName;
+        if (sv::isEscapedName(ifaceName))
+          os << ' ';
+        os << "." << modportAttr.getNestedReferences().front().getValue();
         return true;
       })
       .Case<UnpackedArrayType>([&](UnpackedArrayType arrayType) {
@@ -1950,10 +2040,18 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
 
         if (auto *package = typedecl->getParentOp();
             isa<PackageOp, PackageExternOp>(package)) {
-          if (package != emitter.currentPackage)
-            os << getSymOpName(package) << "::";
+          if (package != emitter.currentPackage) {
+            auto pkgName = getSymOpName(package);
+            os << pkgName;
+            if (sv::isEscapedName(pkgName))
+              os << ' ';
+            os << "::";
+          }
         }
-        os << typedecl.getPreferredName();
+        auto typeName = typedecl.getPreferredName();
+        os << typeName;
+        if (!dims.empty() && sv::isEscapedName(typeName))
+          os << ' ';
         emitDims(dims, os, typedecl->getLoc(), emitter);
         return true;
       })
@@ -2070,11 +2168,12 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
   }
   if (auto parameterRef = dyn_cast<ParamDeclRefAttr>(value)) {
     // Get the name of this parameter (in case it got renamed).
-    os << state.globalNames.getParameterVerilogName(currentModuleOp,
-                                                    parameterRef.getName());
+    auto paramName = state.globalNames.getParameterVerilogName(
+        currentModuleOp, parameterRef.getName());
+    os << paramName;
 
     // TODO: Should we support signed parameters?
-    return {Symbol, IsUnsigned};
+    return {Symbol, IsUnsigned, sv::isEscapedName(paramName)};
   }
 
   // Handle nested expressions.
@@ -2180,16 +2279,22 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
   // This returns true if the operand is signed.
   // TODO: This could try harder to omit redundant casts like the mainline
   // expression emitter.
+  bool lastEndedWithEscapedId = false;
   auto emitOperand = [&](Attribute operand) -> bool {
     // If surrounding with signed/unsigned, inner expr doesn't need parens.
     auto subprec = operandSign.has_value() ? LowestPrecedence : subprecedence;
     if (operandSign.has_value())
       os << (*operandSign == IsSigned ? "$signed(" : "$unsigned(");
-    auto signedness =
-        printParamValue(operand, os, subprec, emitError).signedness;
+    auto subInfo = printParamValue(operand, os, subprec, emitError);
+    auto signedness = subInfo.signedness;
     if (operandSign.has_value()) {
+      if (subInfo.endsWithEscapedId)
+        os << ' ';
       os << ')';
       signedness = *operandSign;
+      lastEndedWithEscapedId = false;
+    } else {
+      lastEndedWithEscapedId = subInfo.endsWithEscapedId;
     }
     return signedness == IsSigned;
   };
@@ -2220,16 +2325,28 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
       }
     }
 
+    if (lastEndedWithEscapedId && !operatorStr.empty() &&
+        !llvm::isSpace(operatorStr.front()))
+      os << ' ';
     os << operatorStr;
     allOperandsSigned &= emitOperand(op);
   }
-  if (hasOpenClose)
+  if (hasOpenClose) {
+    if (lastEndedWithEscapedId && !closeStr.empty() &&
+        !llvm::isSpace(closeStr.front()))
+      os << ' ';
     os << closeStr;
+    lastEndedWithEscapedId = false;
+  }
   if (prec > parenthesizeIfLooserThan) {
+    if (lastEndedWithEscapedId)
+      os << ' ';
     os << ')';
     prec = Selection;
+    lastEndedWithEscapedId = false;
   }
-  return {prec, allOperandsSigned ? IsSigned : IsUnsigned};
+  return {prec, allOperandsSigned ? IsSigned : IsUnsigned,
+          lastEndedWithEscapedId};
 }
 // NOLINTEND(misc-no-recursion)
 
@@ -2406,8 +2523,7 @@ private:
 
   /// Emit braced list of values surrounded by `{` and `}`.
   void emitBracedList(ValueRange ops) {
-    return emitBracedList(
-        ops, [&]() { ps << "{"; }, [&]() { ps << "}"; });
+    return emitBracedList(ops, [&]() { ps << "{"; }, [&]() { ps << "}"; });
   }
 
   /// Print an APInt constant.
@@ -2755,11 +2871,11 @@ SubExprInfo ExprEmitter::emitSubExpr(Value exp,
     // All wires are declared as unsigned, so if the client needed it signed,
     // emit a conversion.
     if (signRequirement == RequireSigned) {
-      ps << "$signed(" << PPExtString(getVerilogValueName(exp)) << ")";
+      ps << "$signed(" << PPVerilogName(getVerilogValueName(exp)) << ")";
       return {Symbol, IsSigned};
     }
 
-    ps << PPExtString(getVerilogValueName(exp));
+    ps << PPVerilogName(getVerilogValueName(exp));
     return {Symbol, IsUnsigned};
   }
 
@@ -2955,8 +3071,8 @@ SubExprInfo ExprEmitter::visitSV(GetModportOp op) {
     emitError(op, "SV attributes emission is unimplemented for the op");
 
   auto decl = op.getReferencedDecl(state.symbolCache);
-  ps << PPExtString(getVerilogValueName(op.getIface())) << "."
-     << PPExtString(getSymOpName(decl));
+  ps << PPVerilogName(getVerilogValueName(op.getIface())) << "."
+     << PPVerilogName(getSymOpName(decl));
   return {Selection, IsUnsigned};
 }
 
@@ -2980,8 +3096,8 @@ SubExprInfo ExprEmitter::visitSV(ReadInterfaceSignalOp op) {
 
   auto decl = op.getReferencedDecl(state.symbolCache);
 
-  ps << PPExtString(getVerilogValueName(op.getIface())) << "."
-     << PPExtString(getSymOpName(decl));
+  ps << PPVerilogName(getVerilogValueName(op.getIface())) << "."
+     << PPVerilogName(getSymOpName(decl));
   return {Selection, IsUnsigned};
 }
 
@@ -2992,8 +3108,8 @@ SubExprInfo ExprEmitter::visitSV(XMROp op) {
   if (op.getIsRooted())
     ps << "$root.";
   for (auto s : op.getPath())
-    ps << PPExtString(cast<StringAttr>(s).getValue()) << ".";
-  ps << PPExtString(op.getTerminal());
+    ps << PPVerilogName(cast<StringAttr>(s).getValue()) << ".";
+  ps << PPVerilogName(op.getTerminal());
   return {Selection, IsUnsigned};
 }
 
@@ -3008,17 +3124,17 @@ SubExprInfo ExprEmitter::visitSV(XMRRefOp op) {
   auto namepath = globalRef.getNamepathAttr().getValue();
   auto *module = state.symbolCache.getDefinition(
       cast<InnerRefAttr>(namepath.front()).getModule());
-  ps << PPExtString(getSymOpName(module));
+  ps << PPVerilogName(getSymOpName(module));
   for (auto sym : namepath) {
     ps << ".";
     auto innerRef = cast<InnerRefAttr>(sym);
     auto ref = state.symbolCache.getInnerDefinition(innerRef.getModule(),
                                                     innerRef.getName());
     if (ref.hasPort()) {
-      ps << PPExtString(getPortVerilogName(ref.getOp(), ref.getPort()));
+      ps << PPVerilogName(getPortVerilogName(ref.getOp(), ref.getPort()));
       continue;
     }
-    ps << PPExtString(getSymOpName(ref.getOp()));
+    ps << PPVerilogName(getSymOpName(ref.getOp()));
   }
   auto leaf = op.getVerbatimSuffixAttr();
   if (leaf && leaf.size())
@@ -3187,7 +3303,7 @@ void ExprEmitter::printConstantStruct(
         [&](const auto &fieldAndValue) {
           ps.scopedBox(PP::ibox2, [&]() {
             const auto &[field, value] = fieldAndValue;
-            ps << PPExtString(emitter.getVerilogStructFieldName(field.name))
+            ps << PPVerilogName(emitter.getVerilogStructFieldName(field.name))
                << ":" << PP::space;
             printConstantAggregate(value, field.type, op);
           });
@@ -3249,10 +3365,8 @@ SubExprInfo ExprEmitter::visitTypeOp(ParamValueOp op) {
   if (hasSVAttributes(op))
     emitError(op, "SV attributes emission is unimplemented for the op");
 
-  return ps.invokeWithStringOS([&](auto &os) {
-    return emitter.printParamValue(op.getValue(), os, [&]() {
-      return op->emitOpError("invalid parameter use");
-    });
+  return emitter.emitParamValue(ps, op.getValue(), [&]() {
+    return op->emitOpError("invalid parameter use");
   });
 }
 
@@ -3380,7 +3494,7 @@ SubExprInfo ExprEmitter::visitSV(StructFieldInOutOp op) {
 
   auto prec = emitSubExpr(op.getInput(), Selection);
   ps << "."
-     << PPExtString(emitter.getVerilogStructFieldName(op.getFieldAttr()));
+     << PPVerilogName(emitter.getVerilogStructFieldName(op.getFieldAttr()));
   return {Selection, prec.signedness};
 }
 
@@ -3499,7 +3613,7 @@ SubExprInfo ExprEmitter::printStructCreate(
         filteredFields, [&]() { ps << "'{"; },
         [&](const auto &field) {
           ps.scopedBox(PP::ibox2, [&]() {
-            ps << PPExtString(
+            ps << PPVerilogName(
                       emitter.getVerilogStructFieldName(field.value().name))
                << ":" << PP::space;
             fieldFn(field.value(), field.index());
@@ -3543,7 +3657,7 @@ SubExprInfo ExprEmitter::visitTypeOp(StructExtractOp op) {
 
   emitSubExpr(op.getInput(), Selection);
   ps << "."
-     << PPExtString(emitter.getVerilogStructFieldName(op.getFieldNameAttr()));
+     << PPVerilogName(emitter.getVerilogStructFieldName(op.getFieldNameAttr()));
   return {Selection, IsUnsigned};
 }
 
@@ -3563,14 +3677,15 @@ SubExprInfo ExprEmitter::visitTypeOp(StructInjectOp op) {
         } else {
           emitSubExpr(op.getInput(), Selection);
           ps << "."
-             << PPExtString(emitter.getVerilogStructFieldName(field.name));
+             << PPVerilogName(emitter.getVerilogStructFieldName(field.name));
         }
       },
       printAsPattern, op);
 }
 
 SubExprInfo ExprEmitter::visitTypeOp(EnumConstantOp op) {
-  ps << PPSaveString(emitter.fieldNameResolver.getEnumFieldName(op.getField()));
+  ps << PPVerilogName::saved(
+      emitter.fieldNameResolver.getEnumFieldName(op.getField()));
   return {Selection, IsUnsigned};
 }
 
@@ -3645,10 +3760,10 @@ SubExprInfo ExprEmitter::visitTypeOp(UnionExtractOp op) {
   // If the element needs padding then we need to get the actual element out
   // of an anonymous structure.
   if (needsPadding)
-    ps << "." << PPExtString(verilogFieldName);
+    ps << "." << PPVerilogName(verilogFieldName);
 
   // Get the correct member from the union.
-  ps << "." << PPExtString(verilogFieldName);
+  ps << "." << PPVerilogName(verilogFieldName);
   return {Selection, IsUnsigned};
 }
 
@@ -4610,9 +4725,9 @@ LogicalResult StmtEmitter::visitSV(InterfaceInstanceOp op) {
   auto verilogName = getSymOpName(interfaceOp);
   if (!prefix.empty())
     ps << PPExtString(prefix);
-  ps << PPExtString(verilogName)
+  ps << PPVerilogName(verilogName)
      << PP::nbsp /* don't break, may be comment line */
-     << PPExtString(op.getName()) << "();";
+     << PPVerilogName(getSymOpName(op)) << "();";
 
   ps.addCallback({op, false});
   emitLocationInfoAndNewLine(ops);
@@ -4651,7 +4766,7 @@ LogicalResult StmtEmitter::emitOutputLikeOp(Operation *op,
       // Emit "assign" only in a non-procedural region.
       if (!isProcedural)
         ps << "assign" << PP::space;
-      ps << PPExtString(port.getVerilogName());
+      ps << PPVerilogName(port.getVerilogName());
       ps << PP::space << "=" << PP::space;
       ps.scopedBox(PP::ibox0, [&]() {
         // If this is a zero-width constant then don't emit it (illegal). Else,
@@ -4709,7 +4824,7 @@ LogicalResult StmtEmitter::visitStmt(TypedeclOp op) {
       emitter.printPackedType(stripUnpackedTypes(op.getType()), os, op.getLoc(),
                               op.getAliasType(), false);
     });
-    ps << PP::space << PPExtString(op.getPreferredName());
+    ps << PP::space << PPVerilogName(op.getPreferredName());
     ps.invokeWithStringOS(
         [&](auto &os) { emitter.printUnpackedTypePostfix(op.getType(), os); });
     ps << ";";
@@ -4724,7 +4839,7 @@ LogicalResult StmtEmitter::visitSV(PackageOp op) {
   llvm::SaveAndRestore<Operation *> package(emitter.currentPackage, op);
   startStatement();
   ps.addCallback({op, true});
-  ps << "package " << PPExtString(getSymOpName(op)) << ";";
+  ps << "package " << PPVerilogName(getSymOpName(op)) << ";";
   setPendingNewline();
   ps.scopedBox(PP::bbox2, [&]() { emitStatementBlock(*op.getBodyBlock()); });
   startStatement();
@@ -4761,7 +4876,7 @@ LogicalResult StmtEmitter::emitFunctionCall(CallOpTy op) {
 
   auto arguments = callee.getPortList(true);
 
-  ps << PPExtString(getSymOpName(callee)) << "(";
+  ps << PPVerilogName(getSymOpName(callee)) << "(";
 
   bool needsComma = false;
   auto printArg = [&](Value value) {
@@ -4810,7 +4925,7 @@ void emitFunctionSignature(ModuleEmitter &emitter, PPS &ps, FuncOp op,
     });
   } else
     ps << "void";
-  ps << PP::nbsp << PPExtString(getSymOpName(op));
+  ps << PP::nbsp << PPVerilogName(getSymOpName(op));
 
   emitter.emitPortList(
       op, ModulePortInfo(op.getPortList(/*excludeExplicitReturn=*/true)), true);
@@ -5161,11 +5276,11 @@ LogicalResult StmtEmitter::visitSV(GenerateOp op) {
   startStatement();
   ps.addCallback({op, true});
   ps << "generate" << PP::newline;
-  ps << "begin: " << PPExtString(getSymOpName(op));
+  ps << "begin: " << PPVerilogName(getSymOpName(op));
   setPendingNewline();
   emitStatementBlock(op.getBody().getBlocks().front());
   startStatement();
-  ps << "end: " << PPExtString(getSymOpName(op)) << PP::newline;
+  ps << "end: " << PPVerilogName(getSymOpName(op)) << PP::newline;
   ps << "endgenerate";
   ps.addCallback({op, false});
   setPendingNewline();
@@ -5178,10 +5293,8 @@ LogicalResult StmtEmitter::visitSV(GenerateCaseOp op) {
   startStatement();
   ps.addCallback({op, true});
   ps << "case (";
-  ps.invokeWithStringOS([&](auto &os) {
-    emitter.printParamValue(
-        op.getCond(), os, VerilogPrecedence::Selection,
-        [&]() { return op->emitOpError("invalid case parameter"); });
+  emitter.emitParamValue(ps, op.getCond(), VerilogPrecedence::Selection, [&]() {
+    return op->emitOpError("invalid case parameter");
   });
   ps << ")";
   setPendingNewline();
@@ -5208,20 +5321,18 @@ LogicalResult StmtEmitter::visitSV(GenerateCaseOp op) {
       if (!isa<mlir::TypedAttr>(patternAttr))
         ps << "default";
       else
-        ps.invokeWithStringOS([&](auto &os) {
-          emitter.printParamValue(
-              patternAttr, os, VerilogPrecedence::LowestPrecedence,
-              [&]() { return op->emitOpError("invalid case value"); });
-        });
+        emitter.emitParamValue(
+            ps, patternAttr, VerilogPrecedence::LowestPrecedence,
+            [&]() { return op->emitOpError("invalid case value"); });
 
       StringRef legalName =
           legalizeName(cast<StringAttr>(caseNames[i]).getValue(), nextGenIds,
                        options.caseInsensitiveKeywords);
-      ps << ": begin: " << PPExtString(legalName);
+      ps << ": begin: " << PPVerilogName::saved(legalName);
       setPendingNewline();
       emitStatementBlock(region.getBlocks().front());
       startStatement();
-      ps << "end: " << PPExtString(legalName);
+      ps << "end: " << PPVerilogName::saved(legalName);
       setPendingNewline();
     }
   });
@@ -5243,39 +5354,35 @@ LogicalResult StmtEmitter::visitSV(GenerateForOp op) {
   ps << "for (";
   ps.scopedBox(PP::cbox0, [&]() {
     emitAssignLike(
-        [&]() { ps << "genvar" << PP::nbsp << PPExtString(inductionVarName); },
         [&]() {
-          ps.invokeWithStringOS([&](auto &os) {
-            emitter.printParamValue(
-                op.getLowerBound(), os, VerilogPrecedence::LowestPrecedence,
-                [&]() { return op->emitOpError("invalid lower bound"); });
-          });
+          ps << "genvar" << PP::nbsp << PPVerilogName(inductionVarName);
+        },
+        [&]() {
+          emitter.emitParamValue(
+              ps, op.getLowerBound(), VerilogPrecedence::LowestPrecedence,
+              [&]() { return op->emitOpError("invalid lower bound"); });
         },
         PPExtString("="));
     ps << PP::space;
 
     emitAssignLike(
-        [&]() { ps << PPExtString(inductionVarName); },
+        [&]() { ps << PPVerilogName(inductionVarName); },
         [&]() {
-          ps.invokeWithStringOS([&](auto &os) {
-            emitter.printParamValue(
-                op.getUpperBound(), os, VerilogPrecedence::LowestPrecedence,
-                [&]() { return op->emitOpError("invalid upper bound"); });
-          });
+          emitter.emitParamValue(
+              ps, op.getUpperBound(), VerilogPrecedence::LowestPrecedence,
+              [&]() { return op->emitOpError("invalid upper bound"); });
         },
         PPExtString("<"));
     ps << PP::space;
 
-    ps << PPExtString(inductionVarName) << PP::nbsp << "+=" << PP::nbsp;
-    ps.invokeWithStringOS([&](auto &os) {
-      emitter.printParamValue(
-          op.getStep(), os, VerilogPrecedence::LowestPrecedence,
-          [&]() { return op->emitOpError("invalid step"); });
-    });
+    ps << PPVerilogName(inductionVarName) << PP::nbsp << "+=" << PP::nbsp;
+    emitter.emitParamValue(ps, op.getStep(),
+                           VerilogPrecedence::LowestPrecedence,
+                           [&]() { return op->emitOpError("invalid step"); });
     ps << ") begin";
     StringRef blockName = op.getGenBlockName();
     if (!blockName.empty())
-      ps << " : " << PPExtString(blockName);
+      ps << " : " << PPVerilogName(blockName);
   });
 
   ps << PP::neverbreak;
@@ -5307,21 +5414,21 @@ LogicalResult StmtEmitter::visitSV(ForOp op) {
             emitter.emitTypeDims(op.getInductionVar().getType(), op.getLoc(),
                                  os);
           });
-          ps << PP::nbsp << PPExtString(inductionVarName);
+          ps << PP::nbsp << PPVerilogName(inductionVarName);
         },
         [&]() { emitExpression(op.getLowerBound(), ops); }, PPExtString("="));
     // Break between statements.
     ps << PP::space;
 
     // Emit bounds-check statement.
-    emitAssignLike([&]() { ps << PPExtString(inductionVarName); },
+    emitAssignLike([&]() { ps << PPVerilogName(inductionVarName); },
                    [&]() { emitExpression(op.getUpperBound(), ops); },
                    PPExtString("<"));
     // Break between statements.
     ps << PP::space;
 
     // Emit update statement and trailing syntax.
-    emitAssignLike([&]() { ps << PPExtString(inductionVarName); },
+    emitAssignLike([&]() { ps << PPVerilogName(inductionVarName); },
                    [&]() { emitExpression(op.getStep(), ops); },
                    PPExtString("+="), PPExtString(") begin"));
   });
@@ -5339,7 +5446,7 @@ LogicalResult StmtEmitter::visitSV(ForOp op) {
 /// Emit the `<label>:` portion of a verification operation.
 void StmtEmitter::emitAssertionLabel(Operation *op) {
   if (auto label = op->getAttrOfType<StringAttr>("hw.verilogName"))
-    ps << PPExtString(label) << ":" << PP::space;
+    ps << PPVerilogName(label) << ":" << PP::space;
 }
 
 /// Emit the optional ` else $error(...)` portion of an immediate or concurrent
@@ -5836,8 +5943,9 @@ LogicalResult StmtEmitter::visitSV(CaseOp op) {
             });
           })
           .Case<CaseEnumPattern>([&](auto enumPattern) {
-            ps << PPExtString(emitter.fieldNameResolver.getEnumFieldName(
-                cast<hw::EnumFieldAttr>(enumPattern->attr())));
+            ps << PPVerilogName::saved(
+                emitter.fieldNameResolver.getEnumFieldName(
+                    cast<hw::EnumFieldAttr>(enumPattern->attr())));
           })
           .Case<CaseExprPattern>([&](auto) {
             emitExpression(op.getCaseValues()[caseValueIndex++], ops);
@@ -5883,7 +5991,7 @@ LogicalResult StmtEmitter::visitStmt(InstanceOp op) {
   auto *moduleOp =
       state.symbolCache.getDefinition(op.getReferencedModuleNameAttr());
   assert(moduleOp && "Invalid IR");
-  ps << PPExtString(getVerilogModuleName(moduleOp));
+  ps << PPVerilogName(getVerilogModuleName(moduleOp));
 
   // If this is a parameterized module, then emit the parameters.
   if (!op.getParameters().empty()) {
@@ -5907,14 +6015,12 @@ LogicalResult StmtEmitter::visitStmt(InstanceOp op) {
         ps << "," << PP::newline;
       }
       ps << ".";
-      ps << PPExtString(
+      ps << PPVerilogName(
           state.globalNames.getParameterVerilogName(moduleOp, param.getName()));
       ps << "(";
-      ps.invokeWithStringOS([&](auto &os) {
-        emitter.printParamValue(param.getValue(), os, [&]() {
-          return op->emitOpError("invalid instance parameter '")
-                 << param.getName().getValue() << "' value";
-        });
+      emitter.emitParamValue(ps, param.getValue(), [&]() {
+        return op->emitOpError("invalid instance parameter '")
+               << param.getName().getValue() << "' value";
       });
       ps << ")";
     }
@@ -5923,7 +6029,7 @@ LogicalResult StmtEmitter::visitStmt(InstanceOp op) {
     }
   }
 
-  ps << PP::nbsp << PPExtString(getSymOpName(op));
+  ps << PP::nbsp << PPVerilogName(getSymOpName(op));
 
   ModulePortInfo modPortInfo(cast<PortList>(moduleOp).getPortList());
   SmallVector<Value> instPortValues(modPortInfo.size());
@@ -6010,7 +6116,7 @@ void StmtEmitter::emitInstancePortList(Operation *op,
 
     ps.scopedBox(isZeroWidth ? PP::neverbox : PP::ibox2, [&]() {
       auto modPortName = modPort.getVerilogName();
-      ps << "." << PPExtString(modPortName);
+      ps << "." << PPVerilogName(modPortName);
       // Align to the column if fits, else no-break and accept possible overrun.
       if (modPortName.size() <= maxNameLength)
         ps.spaces(maxNameLength - modPortName.size() + 1);
@@ -6040,7 +6146,7 @@ void StmtEmitter::emitInstancePortList(Operation *op,
           // Keep this synchronized with countStatements() and
           // visitStmt(OutputOp).
           size_t outputPortNo = portVal.getUses().begin()->getOperandNumber();
-          ps << PPExtString(
+          ps << PPVerilogName(
               containingPortList.atOutput(outputPortNo).getVerilogName());
         } else {
           portVal = getWireForValue(portVal);
@@ -6077,7 +6183,7 @@ LogicalResult StmtEmitter::visitSV(InterfaceOp op) {
   // TODO: source info!
   startStatement();
   ps.addCallback({op, true});
-  ps << "interface " << PPExtString(getSymOpName(op)) << ";";
+  ps << "interface " << PPVerilogName(getSymOpName(op)) << ";";
   setPendingNewline();
   // FIXME: Don't emit the body of this as general statements, they aren't!
   emitStatementBlock(*op.getBodyBlock());
@@ -6111,7 +6217,7 @@ LogicalResult StmtEmitter::visitSV(InterfaceSignalOp op) {
     emitter.printPackedType(stripUnpackedTypes(op.getType()), os, op->getLoc(),
                             Type(), false);
   });
-  ps << PP::nbsp << PPExtString(getSymOpName(op));
+  ps << PP::nbsp << PPVerilogName(getSymOpName(op));
   ps.invokeWithStringOS(
       [&](auto &os) { emitter.printUnpackedTypePostfix(op.getType(), os); });
   ps << ";";
@@ -6125,14 +6231,14 @@ LogicalResult StmtEmitter::visitSV(InterfaceSignalOp op) {
 LogicalResult StmtEmitter::visitSV(InterfaceModportOp op) {
   startStatement();
   ps.addCallback({op, true});
-  ps << "modport " << PPExtString(getSymOpName(op)) << "(";
+  ps << "modport " << PPVerilogName(getSymOpName(op)) << "(";
 
   // TODO: revisit, better breaks/grouping.
   llvm::interleaveComma(op.getPorts(), ps, [&](const Attribute &portAttr) {
     auto port = cast<ModportStructAttr>(portAttr);
     ps << PPExtString(stringifyEnum(port.getDirection().getValue())) << " ";
     auto *signalDecl = state.symbolCache.getDefinition(port.getSignal());
-    ps << PPExtString(getSymOpName(signalDecl));
+    ps << PPVerilogName(getSymOpName(signalDecl));
   });
 
   ps << ");";
@@ -6148,7 +6254,7 @@ LogicalResult StmtEmitter::visitSV(AssignInterfaceSignalOp op) {
   // TODO: emit like emitAssignLike does, maybe refactor.
   ps << "assign ";
   emitExpression(op.getIface(), emitted);
-  ps << "." << PPExtString(op.getSignalName()) << " = ";
+  ps << "." << PPVerilogName(op.getSignalName()) << " = ";
   emitExpression(op.getRhs(), emitted);
   ps << ";";
   ps.addCallback({op, false});
@@ -6389,7 +6495,7 @@ LogicalResult StmtEmitter::emitDeclaration(Operation *op) {
     column += numSpaces;
 
     // Emit the name.
-    ps << PPExtString(getSymOpName(op));
+    ps << PPVerilogName(getSymOpName(op));
 
     // Print out any array subscripts or other post-name stuff.
     ps.invokeWithStringOS(
@@ -6409,10 +6515,8 @@ LogicalResult StmtEmitter::emitDeclaration(Operation *op) {
 
     if (auto localparam = dyn_cast<LocalParamOp>(op)) {
       ps << PP::space << "=" << PP::space;
-      ps.invokeWithStringOS([&](auto &os) {
-        emitter.printParamValue(localparam.getValue(), os, [&]() {
-          return op->emitOpError("invalid localparam value");
-        });
+      emitter.emitParamValue(ps, localparam.getValue(), [&]() {
+        return op->emitOpError("invalid localparam value");
       });
     }
 
@@ -6587,9 +6691,9 @@ void ModuleEmitter::emitBind(BindOp op) {
 
   startStatement();
   ps.addCallback({op, true});
-  ps << "bind " << PPExtString(parentVerilogName.getValue()) << PP::nbsp
-     << PPExtString(childVerilogName.getValue()) << PP::nbsp
-     << PPExtString(getSymOpName(inst)) << " (";
+  ps << "bind " << PPVerilogName(parentVerilogName.getValue()) << PP::nbsp
+     << PPVerilogName(childVerilogName.getValue()) << PP::nbsp
+     << PPVerilogName(getSymOpName(inst)) << " (";
   bool isFirst = true; // True until we print a port.
   ps.scopedBox(PP::bbox2, [&]() {
     ModulePortInfo childPortInfo(cast<PortList>(childMod).getPortList());
@@ -6643,7 +6747,7 @@ void ModuleEmitter::emitBind(BindOp op) {
         ps << PP::neverbox << "//";
       }
 
-      ps << "." << PPExtString(elt.getName());
+      ps << "." << PPVerilogName(elt.getName());
       // Align to the column if fits, else no-break and accept possible overrun.
       if (elt.getName().size() <= maxNameLength)
         ps.nbsp(maxNameLength - elt.getName().size());
@@ -6659,7 +6763,7 @@ void ModuleEmitter::emitBind(BindOp op) {
           // If this is directly using the output port of the containing
           // module, just specify that directly.
           size_t outputPortNo = portVal.getUses().begin()->getOperandNumber();
-          ps << PPExtString(
+          ps << PPVerilogName(
               parentPortList.atOutput(outputPortNo).getVerilogName());
         } else {
           portVal = portVal.getUsers().begin()->getOperand(0);
@@ -6696,9 +6800,9 @@ void ModuleEmitter::emitBindInterface(BindInterfaceOp op) {
       instance.getInterfaceType().getInterface());
   startStatement();
   ps.addCallback({op, true});
-  ps << "bind " << PPExtString(instantiator) << PP::nbsp
-     << PPExtString(cast<InterfaceOp>(*interface).getSymName()) << PP::nbsp
-     << PPExtString(getSymOpName(instance)) << " (.*);" << PP::newline;
+  ps << "bind " << PPVerilogName(instantiator) << PP::nbsp
+     << PPVerilogName(cast<InterfaceOp>(*interface).getSymName()) << PP::nbsp
+     << PPVerilogName(getSymOpName(instance)) << " (.*);" << PP::newline;
   ps.addCallback({op, false});
   setPendingNewline();
 }
@@ -6770,17 +6874,15 @@ void ModuleEmitter::emitParameters(Operation *module, ArrayAttr params) {
             if (scratch.size() < maxTypeWidth)
               ps.nbsp(maxTypeWidth - scratch.size());
 
-            ps << PPExtString(state.globalNames.getParameterVerilogName(
+            ps << PPVerilogName(state.globalNames.getParameterVerilogName(
                 module, paramAttr.getName()));
 
             if (defaultValue) {
               ps << " = ";
-              ps.invokeWithStringOS([&](auto &os) {
-                printParamValue(defaultValue, os, [&]() {
-                  return module->emitError("parameter '")
-                         << paramAttr.getName().getValue()
-                         << "' has invalid value";
-                });
+              emitParamValue(ps, defaultValue, [&]() {
+                return module->emitError("parameter '")
+                       << paramAttr.getName().getValue()
+                       << "' has invalid value";
               });
             }
           },
@@ -6907,7 +7009,7 @@ void ModuleEmitter::emitPortList(Operation *module,
       }
 
       // Emit the name.
-      ps << PPExtString(portInfo.at(portIdx).getVerilogName());
+      ps << PPVerilogName(portInfo.at(portIdx).getVerilogName());
 
       // Emit array dimensions.
       ps.invokeWithStringOS(
@@ -6963,7 +7065,7 @@ void ModuleEmitter::emitPortList(Operation *module,
 
           // Emit the name.
           StringRef name = port.getVerilogName();
-          ps << PPExtString(name);
+          ps << PPVerilogName(name);
 
           // Emit array dimensions.
           ps.invokeWithStringOS(
@@ -7014,7 +7116,7 @@ void ModuleEmitter::emitHWModule(HWModuleOp module) {
   emitSVAttributes(module);
   startStatement();
   ps.addCallback({module, true});
-  ps << "module " << PPExtString(getVerilogModuleName(module));
+  ps << "module " << PPVerilogName(getVerilogModuleName(module));
 
   // If we have any parameters, print them on their own line.
   emitParameters(module, module.getParameters());

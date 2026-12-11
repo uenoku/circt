@@ -122,6 +122,9 @@ public:
   /// Add a breakable space.
   void space() { spaces(1); }
 
+  /// Ensure whitespace precedes the next non-whitespace string printed.
+  void spaceBeforeNonWhitespace() { add<SpaceBeforeNonWhitespaceToken>(); }
+
   /// Add a break that is zero-wide if not broken.
   void zerobreak() { add<BreakToken>(0); }
 
@@ -217,6 +220,7 @@ enum class PP {
   neverbreak,
   newline,
   space,
+  spaceBeforeNonWhitespace,
   zerobreak,
 };
 
@@ -311,6 +315,9 @@ public:
       break;
     case PP::space:
       Base::space();
+      break;
+    case PP::spaceBeforeNonWhitespace:
+      Base::spaceBeforeNonWhitespace();
       break;
     case PP::zerobreak:
       Base::zerobreak();

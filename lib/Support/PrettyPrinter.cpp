@@ -65,6 +65,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "circt/Support/PrettyPrinter.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
@@ -122,6 +123,11 @@ void PrettyPrinter::add(Token t) {
         if (scanStack.empty())
           return print({t, 0});
         tokens.push_back({t, 0});
+      })
+      .Case([&](SpaceBeforeNonWhitespaceToken *) {
+        if (scanStack.empty())
+          return print({t, 0});
+        tokens.push_back({t, 0});
       });
   rebaseIfNeeded();
 }
@@ -160,6 +166,7 @@ void PrettyPrinter::eof() {
     checkStack();
     advanceLeft();
   }
+  pendingSpaceBeforeNonWhitespace = false;
   assert(scanStack.empty() && "unclosed groups at EOF");
   if (scanStack.empty())
     clear();
@@ -249,6 +256,13 @@ static uint32_t computeNewIndent(ssize_t newIndent, int32_t offset,
 void PrettyPrinter::print(const FormattedToken &f) {
   llvm::TypeSwitch<const Token *>(&f.token)
       .Case([&](const StringToken *s) {
+        if (pendingSpaceBeforeNonWhitespace) {
+          pendingSpaceBeforeNonWhitespace = false;
+          if (!llvm::isSpace(s->text().front())) {
+            ++pendingIndentation;
+            --space;
+          }
+        }
         space -= f.size;
         os.indent(pendingIndentation);
         pendingIndentation = 0;
@@ -264,9 +278,12 @@ void PrettyPrinter::print(const FormattedToken &f) {
             frame.breaks == PrintBreaks::Fits ||
             (frame.breaks == PrintBreaks::Inconsistent && f.size <= space);
         if (fits) {
+          if (b->spaces() > 0)
+            pendingSpaceBeforeNonWhitespace = false;
           space -= b->spaces();
           pendingIndentation += b->spaces();
         } else {
+          pendingSpaceBeforeNonWhitespace = false;
           os << "\n";
           pendingIndentation =
               computeNewIndent(indent, b->offset(), maxStartingIndent);
@@ -311,6 +328,9 @@ void PrettyPrinter::print(const FormattedToken &f) {
           pendingIndentation = 0;
         }
         listener->print();
+      })
+      .Case([&](const SpaceBeforeNonWhitespaceToken *) {
+        pendingSpaceBeforeNonWhitespace = true;
       });
 }
 } // end namespace pretty

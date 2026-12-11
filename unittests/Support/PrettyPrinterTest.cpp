@@ -119,8 +119,11 @@ protected:
       });
       nestedTokens.append({callbacks.getToken(&locationOut2)});
       nestedTokens.append(argTokens);
-      nestedTokens.append({BreakToken(0), callbacks.getToken(&locationOut2),
-                           EndToken(), StringToken("),"), BreakToken(),
+      nestedTokens.append({BreakToken(0),
+                           callbacks.getToken(&locationOut2),
+                           EndToken(),
+                           StringToken("),"),
+                           BreakToken(),
                            EndToken(),
                            /* BreakToken(0), */});
       nestedTokens.append(argMiddle, argTokens.end());
@@ -154,9 +157,14 @@ protected:
       });
       indentNestedTokens.append(argTokens);
       indentNestedTokens.append({
-          callbacks.getToken(&locationOut3), BreakToken(0), EndToken(),
-          callbacks.getToken(&locationOut3), StringToken("),"), BreakToken(),
-          callbacks.getToken(&locationOut3), EndToken(),
+          callbacks.getToken(&locationOut3),
+          BreakToken(0),
+          EndToken(),
+          callbacks.getToken(&locationOut3),
+          StringToken("),"),
+          BreakToken(),
+          callbacks.getToken(&locationOut3),
+          EndToken(),
           callbacks.getToken(&locationOut3), /* BreakToken(0), */
       });
       indentNestedTokens.append(argMiddle, argTokens.end());
@@ -1103,6 +1111,74 @@ TEST_F(TokenStreamCompareTest, Numeric) {
   test(1.5);
   test(1.2);
   test(1. / 3.);
+}
+
+TEST(PrettyPrinterTest, SpaceBeforeNonWhitespace) {
+  auto render = [](llvm::function_ref<void(TokenStream<> &)> fn,
+                   uint32_t margin = 40) {
+    SmallString<128> out;
+    llvm::raw_svector_ostream os(out);
+    TokenStringSaver saver;
+    PrettyPrinter pp(os, margin, /*baseIndent=*/0, /*currentColumn=*/0,
+                     PrettyPrinter::kMaxMargin / 2, &saver);
+    TokenStream<> ps(pp, saver);
+    fn(ps);
+    ps.eof();
+    return std::string(out);
+  };
+
+  // Followed by non-whitespace inserts a single space.
+  EXPECT_EQ(render([](auto &ps) {
+              ps << "\\a[0]" << PP::spaceBeforeNonWhitespace << ",";
+            }),
+            "\\a[0] ,");
+
+  // Followed by whitespace-leading string does not add an extra space.
+  EXPECT_EQ(render([](auto &ps) {
+              ps << "\\a[0]" << PP::spaceBeforeNonWhitespace << " = 1;";
+            }),
+            "\\a[0] = 1;");
+  EXPECT_EQ(render([](auto &ps) {
+              ps << "\\a[0]" << PP::spaceBeforeNonWhitespace << "\t// loc";
+            }),
+            "\\a[0]\t// loc");
+
+  // Followed by a fitting break with spaces does not double-space.
+  EXPECT_EQ(render([](auto &ps) {
+              ps << "\\a[0]" << PP::spaceBeforeNonWhitespace << PP::space << "&"
+                 << PP::space << "\\b[0]" << PP::spaceBeforeNonWhitespace
+                 << ";";
+            }),
+            "\\a[0] & \\b[0] ;");
+
+  // Followed by a newline does not leave trailing whitespace.
+  EXPECT_EQ(render([](auto &ps) {
+              ps << "\\a[0]" << PP::spaceBeforeNonWhitespace << PP::newline
+                 << ");";
+            }),
+            "\\a[0]\n);");
+
+  // Preserved across zero-width breaks (neverbreak / zerobreak) and boxes.
+  EXPECT_EQ(render([](auto &ps) {
+              ps << PP::ibox0 << "\\a[0]" << PP::spaceBeforeNonWhitespace
+                 << PP::neverbreak << PP::end << ";";
+            }),
+            "\\a[0] ;");
+  EXPECT_EQ(render([](auto &ps) {
+              ps << PP::ibox0 << "\\a[0]" << PP::spaceBeforeNonWhitespace
+                 << PP::neverbreak << "\t// loc" << PP::end << PP::newline;
+            }),
+            "\\a[0]\t// loc\n");
+  EXPECT_EQ(render([](auto &ps) {
+              ps << PP::ibox0 << "\\a[0]" << PP::spaceBeforeNonWhitespace
+                 << PP::neverbreak << PP::end << PP::newline << ");";
+            }),
+            "\\a[0]\n);");
+
+  // At EOF does not leave trailing whitespace.
+  EXPECT_EQ(
+      render([](auto &ps) { ps << "\\a[0]" << PP::spaceBeforeNonWhitespace; }),
+      "\\a[0]");
 }
 
 } // end anonymous namespace

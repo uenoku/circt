@@ -50,7 +50,14 @@ enum class IndentStyle { Visual, Block };
 
 class Token {
 public:
-  enum class Kind { String, Break, Begin, End, Callback };
+  enum class Kind {
+    String,
+    Break,
+    Begin,
+    End,
+    Callback,
+    SpaceBeforeNonWhitespace
+  };
 
   struct TokenInfo {
     Kind kind; // Common initial sequence.
@@ -77,6 +84,8 @@ public:
   // CallbackToken can uniquely identify the data it is associated with, when it
   // is added and popped from the queue.
   struct CallbackInfo : public TokenInfo {};
+  // Ensures whitespace precedes the next non-whitespace character printed.
+  struct SpaceBeforeNonWhitespaceInfo : public TokenInfo {};
 
 private:
   union {
@@ -86,6 +95,7 @@ private:
     BeginInfo beginInfo;
     EndInfo endInfo;
     CallbackInfo callbackInfo;
+    SpaceBeforeNonWhitespaceInfo spaceBeforeNonWhitespaceInfo;
   } data;
 
 protected:
@@ -101,6 +111,8 @@ protected:
       return t.data.endInfo;
     if constexpr (k == Kind::Callback)
       return t.data.callbackInfo;
+    if constexpr (k == Kind::SpaceBeforeNonWhitespace)
+      return t.data.spaceBeforeNonWhitespaceInfo;
     llvm_unreachable("unhandled token kind");
   }
 
@@ -168,6 +180,12 @@ struct CallbackToken : public TokenBase<CallbackToken, Token::Kind::Callback> {
   CallbackToken() = default;
 };
 
+struct SpaceBeforeNonWhitespaceToken
+    : public TokenBase<SpaceBeforeNonWhitespaceToken,
+                       Token::Kind::SpaceBeforeNonWhitespace> {
+  SpaceBeforeNonWhitespaceToken() = default;
+};
+
 //===----------------------------------------------------------------------===//
 // PrettyPrinter
 //===----------------------------------------------------------------------===//
@@ -178,9 +196,9 @@ public:
   struct Listener {
     virtual ~Listener();
     /// No tokens referencing external memory are present.
-    virtual void clear(){};
+    virtual void clear() {};
     /// Listener for print event.
-    virtual void print(){};
+    virtual void print() {};
   };
 
   /// PrettyPrinter for specified stream.
@@ -303,6 +321,10 @@ private:
 
   /// Whitespace to print before next, tracked to avoid trailing whitespace.
   uint32_t pendingIndentation;
+
+  /// If true, emit a single space before the next string token unless it starts
+  /// with whitespace or a break emits whitespace/newline first.
+  bool pendingSpaceBeforeNonWhitespace = false;
 
   /// Target line width.
   const uint32_t margin;
