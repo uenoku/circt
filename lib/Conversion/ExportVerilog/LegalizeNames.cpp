@@ -57,6 +57,10 @@ StringRef NameCollisionResolver::getLegalName(StringRef originalName) {
                       options.caseInsensitiveKeywords);
 }
 
+void NameCollisionResolver::insertUsedName(StringRef name) {
+  sv::reserveName(name, nextGeneratedNameIDs, options.caseInsensitiveKeywords);
+}
+
 //===----------------------------------------------------------------------===//
 // FieldNameResolver
 //===----------------------------------------------------------------------===//

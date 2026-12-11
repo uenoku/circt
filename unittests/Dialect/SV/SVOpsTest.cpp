@@ -116,6 +116,50 @@ TEST(SVDialectNameTest, EscapedNameCollisions) {
   EXPECT_EQ(sv::legalizeName("\\qux", used, false), "\\qux_1");
 }
 
+TEST(SVDialectNameTest, CanonicalNameKeys) {
+  llvm::StringMap<size_t> used;
+  StringRef simple = sv::legalizeName("foo", used, false);
+  EXPECT_EQ(simple, "foo");
+  EXPECT_EQ(used.size(), 1u);
+  EXPECT_TRUE(used.contains("\\foo"));
+  EXPECT_FALSE(used.contains("foo"));
+
+  EXPECT_EQ(sv::legalizeName("\\foo", used, false), "\\foo_0");
+  EXPECT_EQ(sv::legalizeName("foo", used, false), "foo_1");
+  EXPECT_EQ(used.size(), 3u);
+  EXPECT_EQ(used.lookup("\\foo"), 2u);
+
+  EXPECT_EQ(sv::legalizeName("wire", used, false), "wire_0");
+  EXPECT_EQ(sv::legalizeName("\\wire", used, false), "\\wire");
+  EXPECT_TRUE(used.contains("wire"));
+  EXPECT_TRUE(used.contains("\\wire"));
+  EXPECT_TRUE(used.contains("\\wire_0"));
+  EXPECT_EQ(simple, "foo");
+}
+
+TEST(SVDialectNameTest, NameReservations) {
+  llvm::StringMap<size_t> used;
+  sv::reserveName("foo", used, false);
+  sv::reserveName("\\foo", used, false);
+  EXPECT_EQ(used.size(), 1u);
+  EXPECT_EQ(sv::legalizeName("foo", used, false), "foo_0");
+  sv::reserveName("foo", used, false);
+  sv::reserveName("\\foo_1", used, false);
+  EXPECT_EQ(sv::legalizeName("\\foo", used, false), "\\foo_2");
+
+  sv::reserveName("\\bar", used, false);
+  sv::reserveName("bar", used, false);
+  EXPECT_EQ(sv::legalizeName("bar", used, false), "bar_0");
+
+  sv::reserveName("WIRE", used, true);
+  EXPECT_EQ(sv::legalizeName("\\WIRE", used, true), "\\WIRE");
+  EXPECT_EQ(sv::legalizeName("WIRE", used, true), "WIRE_0");
+  sv::reserveName("WIRE", used, true);
+  sv::reserveName("\\WIRE", used, true);
+  EXPECT_EQ(sv::legalizeName("\\WIRE", used, true), "\\WIRE_1");
+  EXPECT_EQ(sv::legalizeName("WIRE", used, true), "WIRE_2");
+}
+
 TEST(SVDialectNameTest, CaseInsensitiveKeywordCollisions) {
   llvm::StringMap<size_t> used;
   EXPECT_EQ(sv::legalizeName("WIRE", used, true), "WIRE_0");

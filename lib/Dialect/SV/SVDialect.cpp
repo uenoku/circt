@@ -92,21 +92,20 @@ static bool isReservedWord(StringRef name, bool caseInsensitiveKeywords) {
   return reservedWords->contains(caseInsensitiveKeywords ? name.lower() : name);
 }
 
-/// Account for equivalence of simple and escaped spellings (IEEE 1800 5.6.1).
-static bool hasNameCollision(StringRef candidate,
-                             const llvm::StringMap<size_t> &usedNames,
-                             bool caseInsensitiveKeywords) {
-  if (usedNames.contains(candidate))
-    return true;
-  if (candidate.starts_with("\\")) {
-    StringRef stripped = candidate.drop_front();
-    // Keyword entries only track suffix counters, not emitted names.
-    return !isReservedWord(stripped, caseInsensitiveKeywords) &&
-           usedNames.contains(stripped);
-  }
-  SmallString<64> escaped("\\");
-  escaped.append(candidate);
-  return usedNames.contains(escaped);
+/// Use escaped spellings as keys so equivalent identifiers share an entry.
+static SmallString<64> getCanonicalName(StringRef name) {
+  SmallString<64> key("\\");
+  key.append(name.starts_with("\\") ? name.drop_front() : name);
+  return key;
+}
+
+void circt::sv::reserveName(StringRef name,
+                            llvm::StringMap<size_t> &nextGeneratedNameIDs,
+                            bool caseInsensitiveKeywords) {
+  if (isReservedWord(name, caseInsensitiveKeywords))
+    nextGeneratedNameIDs.insert({name, 0});
+  else
+    nextGeneratedNameIDs.insert({getCanonicalName(name), 0});
 }
 
 /// Given string \p origName, generate a new name if it conflicts with any
@@ -121,20 +120,21 @@ circt::sv::resolveKeywordConflict(StringRef origName,
   // into the used words cache, but it is large and immutable, so we just query
   // it when needed.
 
-  // Escaped identifiers are never keywords in Verilog.
-  bool isReserved = !origName.starts_with("\\") &&
-                    isReservedWord(origName, caseInsensitiveKeywords);
+  bool escaped = origName.starts_with("\\");
+  bool isReserved = isReservedWord(origName, caseInsensitiveKeywords);
+  auto nameBuffer = getCanonicalName(origName);
+  // Unescaped keyword entries track suffix counters, not emitted identifiers.
+  auto [it, inserted] = nextGeneratedNameIDs.insert(
+      {isReserved ? origName : nameBuffer.str(), 0});
 
   // Fast path: name is valid and unused.
-  if (!isReserved && !hasNameCollision(origName, nextGeneratedNameIDs,
-                                       caseInsensitiveKeywords))
-    return nextGeneratedNameIDs.insert({origName, 0}).first->getKey();
+  if (inserted && !isReserved)
+    return it->getKey().drop_front(escaped ? 0 : 1);
 
   // We need to mutate the name, get the copy ready.
-  SmallString<16> nameBuffer(origName.begin(), origName.end());
   nameBuffer.push_back('_');
   auto baseSize = nameBuffer.size();
-  auto &nextGeneratedNameID = nextGeneratedNameIDs[origName];
+  auto &nextGeneratedNameID = it->second;
 
   while (1) {
     // We need to auto-unique it.
@@ -143,9 +143,9 @@ circt::sv::resolveKeywordConflict(StringRef origName,
 
     // The name may be unique.  No keywords have an underscore followed by a
     // number, so don't check that again.
-    if (!hasNameCollision(nameBuffer, nextGeneratedNameIDs,
-                          caseInsensitiveKeywords))
-      return nextGeneratedNameIDs.insert({nameBuffer, 0}).first->getKey();
+    auto [it, inserted] = nextGeneratedNameIDs.insert({nameBuffer, 0});
+    if (inserted)
+      return it->getKey().drop_front(escaped ? 0 : 1);
 
     // Chop off the suffix and try again until we get a unique name..
     nameBuffer.resize(baseSize);

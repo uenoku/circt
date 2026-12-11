@@ -109,9 +109,7 @@ struct NameCollisionResolver {
   }
 
   /// Insert a string as an already-used name.
-  void insertUsedName(StringRef name) {
-    nextGeneratedNameIDs.insert({name, 0});
-  }
+  void insertUsedName(StringRef name);
 
   /// Handle to LoweringOptions.
   const LoweringOptions &options;
