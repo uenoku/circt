@@ -190,7 +190,13 @@ StringRef circt::sv::legalizeName(StringRef name,
     return resolveKeywordConflict(name, nextGeneratedNameIDs,
                                   caseInsensitiveKeywords);
 
-  // The name consists of at least one invalid character.  Escape it.
+  SmallString<64> escapedName("\\");
+  escapedName.append(name);
+  if (isEscapedName(escapedName))
+    return resolveKeywordConflict(escapedName, nextGeneratedNameIDs,
+                                  caseInsensitiveKeywords);
+
+  // Mangle names that cannot be represented by an escaped identifier.
   SmallString<16> tmpName;
   if (!isValidVerilogCharacterFirst(name.front()) && name.front() != ' ' &&
       name.front() != '.')

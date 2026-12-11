@@ -11,14 +11,26 @@ module attributes {circt.loweringOptions = "locationInfoStyle=none"} {
   // CHECK-NEXT:    output \c[0]
   // CHECK-NEXT:  );
   // CHECK:         assign \c[0] = ~\b[0] & ~\a::b ;
-  hw.module @aiger_top(in %a "\\a::b" : i1, in %b "\\b[0]" : i1,
-                       out "\\c[0]" : i1) {
+  hw.module @aiger_top(in %a "a::b" : i1, in %b "b[0]" : i1,
+                       out "c[0]" : i1) {
     %true = hw.constant true
     %0 = comb.xor bin %b, %true : i1
     %1 = comb.xor bin %a, %true : i1
     %2 = comb.and bin %0, %1 : i1
     hw.output %2 : i1
   }
+
+  // Escape printable names, uniquify equivalent spellings, and mangle the rest.
+  // CHECK-LABEL: module \auto-escape (
+  // CHECK:       input \123 ,
+  // CHECK-NEXT:        \a[0] ,
+  // CHECK-NEXT:        \a[0]_0 ,
+  // CHECK-NEXT:        a_b,
+  // CHECK-NEXT:        a1,
+  // CHECK-NEXT:        a80
+  hw.module @"auto-escape"(in %n "123" : i1, in %a "a[0]" : i1,
+      in %b "\\a[0]" : i1, in %s "a b" : i1, in %c "a\01" : i1,
+      in %u "a\80" : i1) {}
 
   // Raw-stream emission must terminate typedefs and enum members too.
   // CHECK-LABEL: package \pkg[0] ;
@@ -104,7 +116,7 @@ module attributes {circt.loweringOptions = "locationInfoStyle=none"} {
   // Padding names must use legalized field names too.
   // CHECK-LABEL: module union_fields(
   // CHECK:       input union packed {logic [15:0] raw;
-  // CHECK-SAME:   struct packed {logic [3:0] __pre_padding_bad_name; logic [9:0] bad_name; logic [1:0] __post_padding_bad_name;} bad_name;} u
+  // CHECK-SAME:   struct packed {logic [3:0] \__pre_padding_bad.name ; logic [9:0] \bad.name ; logic [1:0] \__post_padding_bad.name ;} \bad.name ;} u
   hw.module @union_fields(in %u : !hw.union<raw: i16, bad.name: i10 offset 2>) {}
 
   // Hierarchical names and bind references need termination at each component.

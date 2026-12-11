@@ -18,7 +18,7 @@ module attributes {circt.loweringOptions = "caseInsensitiveKeywords,locationInfo
   sv.reserve_names ["Req", "State_Idle"]
   sv.package @types {
     hw.typedecl @req, "Req" : i8
-    hw.typedecl @word, "\\word-type" : i8
+    hw.typedecl @word, "word-type" : i8
     hw.typedecl @mixed, "Module" : i8
     hw.typedecl @first, "Word" : i8
     hw.typedecl @second, "Word" : i8
@@ -43,7 +43,7 @@ module attributes {circt.loweringOptions = "caseInsensitiveKeywords,locationInfo
   sv.reserve_names ["Req", "State_Idle"]
   sv.package.extern @types {
     hw.typedecl @req, "Req" : i8
-    hw.typedecl @word, "\\word-type" : i8
+    hw.typedecl @word, "word-type" : i8
     hw.typedecl @mixed, "Module" : i8
     hw.typedecl @first, "Word" : i8
     hw.typedecl @second, "Word" : i8
