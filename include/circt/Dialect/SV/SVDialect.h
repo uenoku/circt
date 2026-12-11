@@ -40,13 +40,16 @@ StringRef legalizeName(llvm::StringRef name,
                        llvm::StringMap<size_t> &nextGeneratedNameIDs,
                        bool caseInsensitiveKeywords);
 
+/// Check if a name is a valid IEEE 1800 escaped identifier (starts with '\'
+/// followed by one or more printable non-whitespace ASCII characters).
+bool isEscapedName(llvm::StringRef name);
+
 /// Check if a name is valid for use in SV output by only containing characters
 /// allowed in SV identifiers.
 ///
 /// Call \c legalizeName() to obtain a legal version of the name.  If \p
-/// caseInsensitive is true, then the check will be done case insensitively.
-/// If \p allowEscapedName is true, IEEE-compliant escaped names are allowed to
-/// pass the check.
+/// caseInsensitiveKeywords is true, then the check will be done case
+/// insensitively.
 bool isNameValid(llvm::StringRef name, bool caseInsensitiveKeywords);
 
 } // namespace sv
