@@ -1070,30 +1070,21 @@ public:
       : pp(os, margin) {}
 
   void add(Token t) {
-    if (pendingEscapedIdTerminator) {
-      if (auto *s = dyn_cast<StringToken>(&t)) {
-        if (!s->text().empty()) {
-          pendingEscapedIdTerminator = false;
-          if (!llvm::isSpace(s->text().front()))
-            pp.add(StringToken(" "));
-        }
-      } else if (auto *b = dyn_cast<BreakToken>(&t)) {
-        pendingEscapedIdTerminator = false;
-        // A zero-width break becomes "space or newline".
-        if (b->spaces() == 0 && !b->neverbreak())
-          t = BreakToken(1, b->offset());
-      }
-    }
-    if (auto *s = dyn_cast<StringToken>(&t))
-      if (endsWithEscapedNameToken(s->text()))
-        pendingEscapedIdTerminator = true;
-    pp.add(t);
+    SmallVector<Token, 2> out;
+    process(t, out);
+    // Only string tokens are inserted, which never release string storage.
+    for (Token &tok : out)
+      pp.add(tok);
   }
 
   template <typename R>
   void addTokens(R &&tokens) {
+    // Go through PrettyPrinter::addTokens so that string storage referenced by
+    // later tokens of the range is not released while it is being added.
+    SmallVector<Token> out;
     for (Token &t : tokens)
-      add(t);
+      process(t, out);
+    pp.addTokens(out);
   }
 
   void eof() {
@@ -1117,6 +1108,29 @@ public:
   PrettyPrinter::Listener *getListener() const { return pp.getListener(); }
 
 private:
+  /// Append \p t to \p out, preceded by escaped identifier termination if
+  /// needed.
+  void process(Token t, SmallVectorImpl<Token> &out) {
+    if (pendingEscapedIdTerminator) {
+      if (auto *s = dyn_cast<StringToken>(&t)) {
+        if (!s->text().empty()) {
+          pendingEscapedIdTerminator = false;
+          if (!llvm::isSpace(s->text().front()))
+            out.push_back(StringToken(" "));
+        }
+      } else if (auto *b = dyn_cast<BreakToken>(&t)) {
+        pendingEscapedIdTerminator = false;
+        // A zero-width break becomes "space or newline".
+        if (b->spaces() == 0 && !b->neverbreak())
+          t = BreakToken(1, b->offset());
+      }
+    }
+    if (auto *s = dyn_cast<StringToken>(&t))
+      if (endsWithEscapedNameToken(s->text()))
+        pendingEscapedIdTerminator = true;
+    out.push_back(t);
+  }
+
   PrettyPrinter pp;
   bool pendingEscapedIdTerminator = false;
 };
