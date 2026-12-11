@@ -121,24 +121,20 @@ struct SubExprInfo {
         endsWithEscapedId(endsWithEscapedId) {}
 };
 
-/// Return true if \p str ends with an IEEE 1800 escaped identifier (either as a
-/// bare identifier or the final component after `::`).
-static bool endsWithEscapedName(StringRef str) {
-  if (sv::isEscapedName(str))
-    return true;
-  auto pos = str.rfind("::");
-  return pos != StringRef::npos && sv::isEscapedName(str.drop_front(pos + 2));
-}
-
-/// Return true if the text of a single token ends with an escaped identifier,
-/// i.e. its last whitespace-separated word does. String literals are always
-/// emitted as a single token, so a token starting with a quote never does.
+/// Return true if the text of a single token ends with an escaped identifier.
+/// An escaped identifier extends to the next whitespace, so this is the case
+/// iff the last whitespace-separated word contains a backslash (e.g. `\a`,
+/// `pkg::\a`, `x.\a`). String literals are always emitted as a single token,
+/// so a token starting with a quote never does.
 static bool endsWithEscapedNameToken(StringRef text) {
-  if (text.starts_with('"') || !text.contains('\\'))
+  if (text.starts_with('"'))
     return false;
-  auto pos = text.find_last_of(" \t\n\v\f\r");
-  return endsWithEscapedName(pos == StringRef::npos ? text
-                                                    : text.drop_front(pos + 1));
+  auto wordStart = text.find_last_of(" \t\n\v\f\r");
+  StringRef lastWord =
+      wordStart == StringRef::npos ? text : text.drop_front(wordStart + 1);
+  auto escapeStart = lastWord.find('\\');
+  return escapeStart != StringRef::npos &&
+         sv::isEscapedName(lastWord.drop_front(escapeStart));
 }
 
 /// Print \p name to \p os, followed by the terminating space required by
@@ -147,7 +143,7 @@ static bool endsWithEscapedNameToken(StringRef text) {
 /// PrettyPrinter cannot see the identifier boundary.
 static void printTerminatedName(raw_ostream &os, StringRef name) {
   os << name;
-  if (endsWithEscapedName(name))
+  if (sv::isEscapedName(name))
     os << ' ';
 }
 
@@ -1655,6 +1651,15 @@ public:
                               VerilogPrecedence parenthesizeIfLooserThan,
                               function_ref<InFlightDiagnostic()> emitError);
 
+  /// Emit a reference to an enum field, qualified with its package if needed.
+  /// The package and field names are emitted as separate tokens.
+  template <typename PPS>
+  void emitEnumFieldName(PPS &ps, hw::EnumFieldAttr attr) {
+    if (auto *package = fieldNameResolver.getEnumFieldPackage(attr))
+      ps << PPExtString(getSymOpName(package)) << "::";
+    ps << PPSaveString(fieldNameResolver.getEnumFieldName(attr));
+  }
+
   //===--------------------------------------------------------------------===//
   // Mutable state while emitting a module body.
 
@@ -1950,8 +1955,7 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
               printTerminatedName(
                   os,
                   emitter.fieldNameResolver.getEnumFieldName(
-                      hw::EnumFieldAttr::get(loc, enumerator, enumPrefixType),
-                      emitter.currentPackage));
+                      hw::EnumFieldAttr::get(loc, enumerator, enumPrefixType)));
             });
         os << "}";
         return true;
@@ -2210,7 +2214,7 @@ ModuleEmitter::printParamValue(Attribute value, raw_ostream &os,
     os << paramName;
 
     // TODO: Should we support signed parameters?
-    return {Symbol, IsUnsigned, endsWithEscapedName(paramName)};
+    return {Symbol, IsUnsigned, sv::isEscapedName(paramName)};
   }
 
   // Handle nested expressions.
@@ -3716,7 +3720,7 @@ SubExprInfo ExprEmitter::visitTypeOp(StructInjectOp op) {
 }
 
 SubExprInfo ExprEmitter::visitTypeOp(EnumConstantOp op) {
-  ps << PPSaveString(emitter.fieldNameResolver.getEnumFieldName(op.getField()));
+  emitter.emitEnumFieldName(ps, op.getField());
   return {Selection, IsUnsigned};
 }
 
@@ -5982,8 +5986,8 @@ LogicalResult StmtEmitter::visitSV(CaseOp op) {
             });
           })
           .Case<CaseEnumPattern>([&](auto enumPattern) {
-            ps << PPSaveString(emitter.fieldNameResolver.getEnumFieldName(
-                cast<hw::EnumFieldAttr>(enumPattern->attr())));
+            emitter.emitEnumFieldName(
+                ps, cast<hw::EnumFieldAttr>(enumPattern->attr()));
           })
           .Case<CaseExprPattern>([&](auto) {
             emitExpression(op.getCaseValues()[caseValueIndex++], ops);

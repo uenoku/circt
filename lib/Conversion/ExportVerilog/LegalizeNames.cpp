@@ -94,18 +94,17 @@ StringAttr FieldNameResolver::getRenamedFieldName(StringAttr fieldName) {
   return newFieldNameAttr;
 }
 
-std::string FieldNameResolver::getEnumFieldName(hw::EnumFieldAttr attr,
-                                                Operation *currentPackage) {
-  if (auto field = globalNames.getPackageEnumField(attr)) {
-    auto [package, name] = *field;
-    if (package != currentPackage) {
-      auto pkgName = getSymOpName(package);
-      return (pkgName + (sv::isEscapedName(pkgName) ? " ::" : "::") +
-              name.getValue())
-          .str();
-    }
-    return name.getValue().str();
-  }
+Operation *FieldNameResolver::getEnumFieldPackage(hw::EnumFieldAttr attr,
+                                                  Operation *currentPackage) {
+  if (auto field = globalNames.getPackageEnumField(attr))
+    if (field->first != currentPackage)
+      return field->first;
+  return nullptr;
+}
+
+std::string FieldNameResolver::getEnumFieldName(hw::EnumFieldAttr attr) {
+  if (auto field = globalNames.getPackageEnumField(attr))
+    return field->second.getValue().str();
 
   auto aliasType = dyn_cast<hw::TypeAliasType>(attr.getType().getValue());
   if (!aliasType)
