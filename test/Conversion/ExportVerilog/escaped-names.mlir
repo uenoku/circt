@@ -124,6 +124,14 @@ module attributes {circt.loweringOptions = "locationInfoStyle=none"} {
     hw.output %elem, %sig, %e, %s_out : !hw.typealias<@"\\pkg[0]"::@t, i4>, i4, !hw.typealias<@"\\pkg[0]"::@E, !hw.enum<e0, e1>>, !hw.struct<"\\f[0]": i1, "\\f[1]": i4>
   }
 
+  // Padding names must use legalized field names too.
+  // CHECK-LABEL: module union_fields(
+  // CHECK:       input union packed {logic [15:0] raw;
+  // CHECK-SAME:   struct packed {logic [3:0] __pre_padding_wire_0; logic [9:0] wire_0; logic [1:0] __post_padding_wire_0;} wire_0;
+  // CHECK-SAME:   struct packed {logic [3:0] __pre_padding_bad_name; logic [9:0] bad_name; logic [1:0] __post_padding_bad_name;} bad_name;} u
+  hw.module @union_fields(in %u : !hw.union<raw: i16, wire: i10 offset 2, bad.name: i10 offset 2>) {
+  }
+
   // Hierarchical names and bind references need termination at each component.
   hw.hierpath @hp [@"\\xmr_top"::@inst, @"\\xmr_sub"::@sig]
 

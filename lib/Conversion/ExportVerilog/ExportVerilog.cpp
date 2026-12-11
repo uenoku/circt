@@ -115,10 +115,8 @@ struct SubExprInfo {
       : precedence(precedence), signedness(signedness) {}
 };
 
-/// Print \p name to \p os, followed by the terminating space required by
-/// IEEE 1800 if it ends with an escaped identifier. Use this when a name is
-/// printed into a string together with the text that follows it, where the
-/// PrettyPrinter cannot see the identifier boundary.
+/// Terminate escaped names embedded in raw text, where the pretty printer
+/// cannot see the identifier boundary.
 static void printTerminatedName(raw_ostream &os, StringRef name) {
   os << name;
   if (sv::isEscapedName(name))
@@ -1032,16 +1030,8 @@ StringRef getVerilogValueName(Value val) {
 
 namespace {
 
-/// PrettyPrinter front-end used by ExportVerilog.
-///
-/// IEEE 1800 requires an escaped identifier to be terminated by whitespace.
-/// Names are emitted as their own tokens, so after a string token that is an
-/// escaped identifier, this makes sure whitespace precedes the next
-/// non-whitespace text: a following string gets a leading space and a following
-/// zero-width break becomes a single-space break. Nothing is added if
-/// whitespace or a line break follows anyway, so this never produces double or
-/// trailing spaces. An explicit `PP::neverbreak` suppresses the terminator;
-/// this is used for verbatim text, which must be emitted unchanged.
+/// Terminate escaped identifier tokens with whitespace, reusing existing spaces
+/// and line breaks. `PP::neverbreak` suppresses termination for verbatim text.
 class VerilogPrettyPrinter {
 public:
   VerilogPrettyPrinter(llvm::raw_ostream &os, uint32_t margin)
@@ -1076,26 +1066,16 @@ public:
   PrettyPrinter::Listener *getListener() const { return pp.getListener(); }
 
 private:
-  /// Append \p t to \p out, preceded by escaped identifier termination if
-  /// needed.
   void process(Token t, SmallVectorImpl<Token> &out) {
-    if (pendingEscapedIdTerminator) {
-      if (auto *s = dyn_cast<StringToken>(&t)) {
-        if (!s->text().empty()) {
-          pendingEscapedIdTerminator = false;
-          if (!llvm::isSpace(s->text().front()))
-            out.push_back(StringToken(" "));
-        }
-      } else if (auto *b = dyn_cast<BreakToken>(&t)) {
-        pendingEscapedIdTerminator = false;
-        // A zero-width break becomes "space or newline".
-        if (b->spaces() == 0 && !b->neverbreak())
-          t = BreakToken(1, b->offset());
-      }
+    if (auto *s = dyn_cast<StringToken>(&t)) {
+      if (pendingEscapedIdTerminator && !llvm::isSpace(s->text().front()))
+        out.push_back(StringToken(" "));
+      pendingEscapedIdTerminator = sv::isEscapedName(s->text());
+    } else if (auto *b = dyn_cast<BreakToken>(&t)) {
+      if (pendingEscapedIdTerminator && b->spaces() == 0 && !b->neverbreak())
+        t = BreakToken(1, b->offset());
+      pendingEscapedIdTerminator = false;
     }
-    if (auto *s = dyn_cast<StringToken>(&t))
-      if (sv::isEscapedName(s->text()))
-        pendingEscapedIdTerminator = true;
     out.push_back(t);
   }
 
@@ -1353,8 +1333,7 @@ void EmitterBase::emitTextWithSubstitutions(
 
       // Emit any text before the substitution.
       auto before = string.take_front(start - 2);
-      // Verbatim text is emitted unchanged; `neverbreak` suppresses escaped
-      // identifier termination.
+      // Suppress escaped identifier termination for raw text.
       if (!before.empty())
         ps << PPExtString(before) << PP::neverbreak;
 
@@ -1546,13 +1525,13 @@ StringAttr ExportVerilog::inferStructuralNameForTemporary(Value expr) {
 
   // Make sure that all temporary names start with an underscore.
   if (addPrefixUnderScore) {
-    if (sv::isEscapedName(result.strref())) {
-      if (result.strref()[1] != '_')
-        result = StringAttr::get(expr.getContext(),
-                                 "\\_" + result.strref().drop_front());
-    } else if (result.strref().front() != '_') {
-      result = StringAttr::get(expr.getContext(), "_" + result.strref());
-    }
+    StringRef name = result.getValue();
+    bool escaped = sv::isEscapedName(name);
+    if (escaped)
+      name = name.drop_front();
+    if (name.front() != '_')
+      result =
+          StringAttr::get(expr.getContext(), (escaped ? "\\_" : "_") + name);
   }
 
   return result;
@@ -1624,8 +1603,7 @@ public:
   //===--------------------------------------------------------------------===//
   // Methods for formatting parameters.
 
-  /// Emit a parameter attribute expression with identifiers as separate tokens
-  /// so the Verilog pretty printer can terminate escaped names as needed.
+  /// Emit a parameter expression as tokens and return its precedence.
   template <typename PPS>
   SubExprInfo printParamValue(PPS &ps, Attribute value,
                               VerilogPrecedence parenthesizeIfLooserThan,
@@ -1821,8 +1799,7 @@ static void emitDim(Attribute width, raw_ostream &os, Location loc,
       getIntAttr(loc.getContext(), typedAttr.getType(),
                  APInt(typedAttr.getType().getIntOrFloatBitWidth(), -1L, true));
   width = ParamExprAttr::get(PEO::Add, typedAttr, negOne);
-  // Use the same token-based emitter as other parameter expressions, without
-  // wrapping. Include the closing punctuation to terminate escaped names.
+  // Include closing punctuation so escaped names are terminated.
   TokenStringSaver saver;
   VerilogPrettyPrinter pp(os, /*margin=*/0);
   TokenStream<VerilogPrettyPrinter> ps(pp, saver);
@@ -1997,7 +1974,7 @@ static bool printPackedTypeImpl(Type type, raw_ostream &os, Location loc,
               printTerminatedName(
                   os, ("\\" + prefix + fieldName.drop_front()).str());
             else
-              os << prefix << element.name.getValue();
+              os << prefix << fieldName;
           };
           int64_t elementWidth = hw::getBitWidth(element.type);
           // Members share the LSB of the union and are moved towards the MSB

@@ -61,17 +61,11 @@ StringRef NameCollisionResolver::getLegalName(StringRef originalName) {
 // FieldNameResolver
 //===----------------------------------------------------------------------===//
 
-void FieldNameResolver::setRenamedFieldName(StringAttr fieldName,
-                                            StringAttr newFieldName) {
-  renamedFieldNames[fieldName] = newFieldName;
-  nextGeneratedNameIDs.insert({newFieldName, 0});
-}
-
 static std::string joinEnumPrefixAndField(StringRef prefix, StringRef field) {
   if (sv::isEscapedName(field)) {
-    if (sv::isEscapedName(prefix))
-      return (prefix + "_" + field.drop_front()).str();
-    return ("\\" + prefix + "_" + field.drop_front()).str();
+    field = field.drop_front();
+    if (!sv::isEscapedName(prefix))
+      return ("\\" + prefix + "_" + field).str();
   }
   return (prefix + "_" + field).str();
 }
@@ -90,7 +84,7 @@ StringAttr FieldNameResolver::getRenamedFieldName(StringAttr fieldName) {
           ? fieldName
           : StringAttr::get(fieldName.getContext(), newFieldName);
 
-  setRenamedFieldName(fieldName, newFieldNameAttr);
+  renamedFieldNames[fieldName] = newFieldNameAttr;
   return newFieldNameAttr;
 }
 

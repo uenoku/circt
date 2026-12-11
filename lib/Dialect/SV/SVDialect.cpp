@@ -92,9 +92,7 @@ static bool isReservedWord(StringRef name, bool caseInsensitiveKeywords) {
   return reservedWords->contains(caseInsensitiveKeywords ? name.lower() : name);
 }
 
-/// Check if \p candidate collides with an already-used name in \p usedNames,
-/// accounting for IEEE 1800 Section 5.6.1 identifier equivalence where an
-/// escaped identifier `\foo` is equivalent to the simple identifier `foo`.
+/// Account for equivalence of simple and escaped spellings (IEEE 1800 5.6.1).
 static bool hasNameCollision(StringRef candidate,
                              const llvm::StringMap<size_t> &usedNames,
                              bool caseInsensitiveKeywords) {
@@ -102,13 +100,9 @@ static bool hasNameCollision(StringRef candidate,
     return true;
   if (candidate.starts_with("\\")) {
     StringRef stripped = candidate.drop_front();
-    // Reserved words are never emitted as simple identifiers; if present in
-    // `usedNames`, they only hold a suffix counter for a previously renamed
-    // keyword.
-    if (!isReservedWord(stripped, caseInsensitiveKeywords) &&
-        usedNames.contains(stripped))
-      return true;
-    return false;
+    // Keyword entries only track suffix counters, not emitted names.
+    return !isReservedWord(stripped, caseInsensitiveKeywords) &&
+           usedNames.contains(stripped);
   }
   SmallString<64> escaped("\\");
   escaped.append(candidate);
@@ -133,11 +127,8 @@ circt::sv::resolveKeywordConflict(StringRef origName,
 
   // Fast path: name is valid and unused.
   if (!isReserved && !hasNameCollision(origName, nextGeneratedNameIDs,
-                                       caseInsensitiveKeywords)) {
-    auto itAndInserted = nextGeneratedNameIDs.insert({origName, 0});
-    assert(itAndInserted.second);
-    return itAndInserted.first->getKey();
-  }
+                                       caseInsensitiveKeywords))
+    return nextGeneratedNameIDs.insert({origName, 0}).first->getKey();
 
   // We need to mutate the name, get the copy ready.
   SmallString<16> nameBuffer(origName.begin(), origName.end());
@@ -153,11 +144,8 @@ circt::sv::resolveKeywordConflict(StringRef origName,
     // The name may be unique.  No keywords have an underscore followed by a
     // number, so don't check that again.
     if (!hasNameCollision(nameBuffer, nextGeneratedNameIDs,
-                          caseInsensitiveKeywords)) {
-      auto itAndInserted = nextGeneratedNameIDs.insert({nameBuffer, 0});
-      assert(itAndInserted.second);
-      return itAndInserted.first->getKey();
-    }
+                          caseInsensitiveKeywords))
+      return nextGeneratedNameIDs.insert({nameBuffer, 0}).first->getKey();
 
     // Chop off the suffix and try again until we get a unique name..
     nameBuffer.resize(baseSize);
@@ -170,6 +158,11 @@ static bool isValidVerilogCharacterFirst(char ch) {
 
 static bool isValidVerilogCharacter(char ch) {
   return isValidVerilogCharacterFirst(ch) || llvm::isDigit(ch) || ch == '$';
+}
+
+static bool isSimpleName(StringRef name) {
+  return !name.empty() && isValidVerilogCharacterFirst(name.front()) &&
+         llvm::all_of(name, isValidVerilogCharacter);
 }
 
 bool circt::sv::isEscapedName(StringRef name) {
@@ -193,9 +186,7 @@ StringRef circt::sv::legalizeName(StringRef name,
                                   caseInsensitiveKeywords);
 
   // Check that the name is valid as the semi-fast path.
-  if ((isValidVerilogCharacterFirst(name.front()) &&
-       llvm::all_of(name, isValidVerilogCharacter)) ||
-      isEscapedName(name))
+  if (isSimpleName(name) || isEscapedName(name))
     return resolveKeywordConflict(name, nextGeneratedNameIDs,
                                   caseInsensitiveKeywords);
 
@@ -224,16 +215,6 @@ StringRef circt::sv::legalizeName(StringRef name,
 ///
 /// Call \c legalizeName() to obtain a legalized version of the name.
 bool circt::sv::isNameValid(StringRef name, bool caseInsensitiveKeywords) {
-  if (name.empty())
-    return false;
-  if (isEscapedName(name))
-    return true;
-  if (!isValidVerilogCharacterFirst(name.front()))
-    return false;
-  for (char ch : name) {
-    if (!isValidVerilogCharacter(ch))
-      return false;
-  }
-
-  return !isReservedWord(name, caseInsensitiveKeywords);
+  return isEscapedName(name) ||
+         (isSimpleName(name) && !isReservedWord(name, caseInsensitiveKeywords));
 }
