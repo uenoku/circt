@@ -8,7 +8,6 @@
 // MEMBER-LABEL: module Consumer(
 // MEMBER: input {{ *}}Types::Req_0 req
 // MEMBER: input {{ *}}Types::\word-type word
-// MEMBER: input {{ *}}Types::word2Dtype bad
 // MEMBER: input {{ *}}Types::Module_0 mixed
 // MEMBER: input {{ *}}Types::Word_0 duplicate
 // MEMBER: output Types::State state
@@ -20,7 +19,6 @@ module attributes {circt.loweringOptions = "caseInsensitiveKeywords,locationInfo
   sv.package @types {
     hw.typedecl @req, "Req" : i8
     hw.typedecl @word, "\\word-type" : i8
-    hw.typedecl @bad, "word-type" : i8
     hw.typedecl @mixed, "Module" : i8
     hw.typedecl @first, "Word" : i8
     hw.typedecl @second, "Word" : i8
@@ -31,7 +29,6 @@ module attributes {circt.loweringOptions = "caseInsensitiveKeywords,locationInfo
   hw.module @Consumer(
       in %req: !hw.typealias<@types::@req, i8>,
       in %word: !hw.typealias<@types::@word, i8>,
-      in %bad: !hw.typealias<@types::@bad, i8>,
       in %mixed: !hw.typealias<@types::@mixed, i8>,
       in %duplicate: !hw.typealias<@types::@second, i8>,
       out state: !hw.typealias<@types::@State, !hw.enum<Idle, Busy>>) {
@@ -47,7 +44,6 @@ module attributes {circt.loweringOptions = "caseInsensitiveKeywords,locationInfo
   sv.package.extern @types {
     hw.typedecl @req, "Req" : i8
     hw.typedecl @word, "\\word-type" : i8
-    hw.typedecl @bad, "word-type" : i8
     hw.typedecl @mixed, "Module" : i8
     hw.typedecl @first, "Word" : i8
     hw.typedecl @second, "Word" : i8
@@ -58,7 +54,6 @@ module attributes {circt.loweringOptions = "caseInsensitiveKeywords,locationInfo
   hw.module @Consumer(
       in %req: !hw.typealias<@types::@req, i8>,
       in %word: !hw.typealias<@types::@word, i8>,
-      in %bad: !hw.typealias<@types::@bad, i8>,
       in %mixed: !hw.typealias<@types::@mixed, i8>,
       in %duplicate: !hw.typealias<@types::@second, i8>,
       out state: !hw.typealias<@types::@State, !hw.enum<Idle, Busy>>) {

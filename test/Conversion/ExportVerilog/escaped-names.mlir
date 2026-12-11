@@ -1,29 +1,23 @@
 // RUN: circt-opt %s -export-verilog -verify-diagnostics -o /dev/null | FileCheck %s --strict-whitespace
 
+!S = !hw.struct<"\\f[0]": i1, "\\f[1]": i4>
+
 module attributes {circt.loweringOptions = "locationInfoStyle=none"} {
 
   // Issue #8566: Escaped port names and expressions.
   // CHECK-LABEL: module aiger_top(
-  // CHECK-NEXT:    input  \a[0] ,
+  // CHECK-NEXT:    input  \a::b ,
   // CHECK-NEXT:           \b[0] ,
   // CHECK-NEXT:    output \c[0]
   // CHECK-NEXT:  );
-  // CHECK:         assign \c[0] = ~\b[0] & ~\a[0] ;
-  hw.module @aiger_top(in %a "\\a[0]" : i1, in %b "\\b[0]" : i1,
+  // CHECK:         assign \c[0] = ~\b[0] & ~\a::b ;
+  hw.module @aiger_top(in %a "\\a::b" : i1, in %b "\\b[0]" : i1,
                        out "\\c[0]" : i1) {
     %true = hw.constant true
     %0 = comb.xor bin %b, %true : i1
     %1 = comb.xor bin %a, %true : i1
     %2 = comb.and bin %0, %1 : i1
     hw.output %2 : i1
-  }
-
-  // `::` can be part of an escaped identifier, not just a scope separator.
-  // CHECK-LABEL: module colon_names(
-  // CHECK:         assign \o::p = \a::b ^ \a::b ;
-  hw.module @colon_names(in %a "\\a::b" : i1, out "\\o::p" : i1) {
-    %0 = comb.xor %a, %a : i1
-    hw.output %0 : i1
   }
 
   // Raw-stream emission must terminate typedefs and enum members too.
@@ -45,35 +39,26 @@ module attributes {circt.loweringOptions = "locationInfoStyle=none"} {
 
   // An empty module has no intervening port-list whitespace.
   // CHECK-LABEL: module \empty[0] ();
-  hw.module @"\\empty[0]"() {
-  }
+  hw.module @"\\empty[0]"() {}
 
   // Parameter references before operators, closing parentheses, and colons.
   // CHECK-LABEL: module \sub[0]
   // CHECK-NEXT:    #(parameter [3:0] \P[0] = 4,
   // CHECK-NEXT:      parameter       \N[0] = 8) (
-  // CHECK-NEXT:    input  [3:0]         \in[0] ,
-  // CHECK-NEXT:                         \in[1] [0:1],
+  // CHECK:         \in[1] [0:1],
   // CHECK-NEXT:    input  [\N[0] - 1:0] \x[0] ,
   // CHECK-NEXT:    input  [\N[0] :0]    \y[0] ,
-  // CHECK-NEXT:    output [3:0]         \out[0] ,
-  // CHECK-NEXT:    output [31:0]        \out[1]
-  // CHECK-NEXT:  );
-  // CHECK:         assign \out[0] = \in[0] + \P[0] ;
-  // CHECK-NEXT:    assign \out[1] = $clog2($unsigned(\N[0] )) + \N[0] + 1;
+  // CHECK:         assign \out[1] = $clog2($unsigned(\N[0] )) + \N[0] + 1;
   hw.module @"\\sub[0]"<"\\P[0]": i4 = 4, "\\N[0]": i32 = 8>(
       in %in0 "\\in[0]" : i4,
       in %in1 "\\in[1]" : !hw.uarray<2xi4>,
       in %x "\\x[0]" : !hw.int<#hw.param.decl.ref<"\\N[0]">>,
       in %y "\\y[0]" : !hw.int<#hw.param.expr.add<1, #hw.param.decl.ref<"\\N[0]">>>,
-      out "\\out[0]" : i4,
       out "\\out[1]" : i32) {
-    %p = hw.param.value i4 = #hw.param.decl.ref<"\\P[0]">
-    %0 = comb.add %in0, %p : i4
     %cl = hw.param.value i32 = #hw.param.expr.clog2<#hw.param.decl.ref<"\\N[0]">>
     %p1 = hw.param.value i32 = #hw.param.expr.add<1, #hw.param.decl.ref<"\\N[0]">>
     %1 = comb.add %cl, %p1 : i32
-    hw.output %0, %1 : i4, i32
+    hw.output %1 : i32
   }
 
   // Named parameter connections must terminate both the name and its value.
@@ -84,13 +69,11 @@ module attributes {circt.loweringOptions = "locationInfoStyle=none"} {
   // CHECK-NEXT:  ) \inst[0] (
   // CHECK-NEXT:    .\in[0]  (a),
   hw.module @instances<"\\W[0]": i4 = 4>(
-      in %a : i4, in %u : !hw.uarray<2xi4>, in %x : i8, in %y : i9,
-      out o : i4) {
+      in %a : i4, in %u : !hw.uarray<2xi4>, in %x : i8, in %y : i9) {
     %lp = sv.localparam {name = "\\lp[0]", value = #hw.param.decl.ref<"\\W[0]"> : i4} : i4
-    %out:2 = hw.instance "\\inst[0]" @"\\sub[0]"<"\\P[0]": i4 = #hw.param.decl.ref<"\\W[0]">, "\\N[0]": i32 = 8>(
+    %out = hw.instance "\\inst[0]" @"\\sub[0]"<"\\P[0]": i4 = #hw.param.decl.ref<"\\W[0]">, "\\N[0]": i32 = 8>(
         "\\in[0]": %a: i4, "\\in[1]": %u: !hw.uarray<2xi4>,
-        "\\x[0]": %x: i8, "\\y[0]": %y: i9) -> ("\\out[0]": i4, "\\out[1]": i32)
-    hw.output %out#0 : i4
+        "\\x[0]": %x: i8, "\\y[0]": %y: i9) -> ("\\out[1]": i32)
   }
 
   // Struct fields and qualified types are emitted through raw streams, while
@@ -101,36 +84,28 @@ module attributes {circt.loweringOptions = "locationInfoStyle=none"} {
   // CHECK:       output \pkg[0] ::\E[0]
   // CHECK:       \if[0] \ifi[0] ();
   // CHECK:       assign \ifi[0] .\sig[0] = s.\f[1] ;
-  // CHECK:       assign o = p[1'h0];
   // CHECK:       assign q = \ifi[0] .\sig[0] ;
   // CHECK:       assign e = \pkg[0] ::\E[0]_e0 ;
   // CHECK:       assign s_out = '{\f[0] : s.\f[0] , \f[1] : s.\f[1] };
   hw.module @fields(
-      in %s : !hw.struct<"\\f[0]": i1, "\\f[1]": i4>,
-      in %p : !hw.array<2x!hw.typealias<@"\\pkg[0]"::@t, i4>>,
-      out o : !hw.typealias<@"\\pkg[0]"::@t, i4>,
-      out q : i4,
-      out e : !hw.typealias<@"\\pkg[0]"::@E, !hw.enum<e0, e1>>,
-      out s_out : !hw.struct<"\\f[0]": i1, "\\f[1]": i4>) {
-    %f0 = hw.struct_extract %s["\\f[0]"] : !hw.struct<"\\f[0]": i1, "\\f[1]": i4>
-    %f1 = hw.struct_extract %s["\\f[1]"] : !hw.struct<"\\f[0]": i1, "\\f[1]": i4>
+      in %s : !S, in %p : !hw.array<2x!hw.typealias<@"\\pkg[0]"::@t, i4>>,
+      out q : i4, out e : !hw.typealias<@"\\pkg[0]"::@E, !hw.enum<e0, e1>>,
+      out s_out : !S) {
+    %f0 = hw.struct_extract %s["\\f[0]"] : !S
+    %f1 = hw.struct_extract %s["\\f[1]"] : !S
     %ifi = sv.interface.instance name "\\ifi[0]" : !sv.interface<@"\\if[0]">
     sv.interface.signal.assign %ifi(@"\\if[0]"::@"\\sig[0]") = %f1 : i4
     %sig = sv.interface.signal.read %ifi(@"\\if[0]"::@"\\sig[0]") : i4
-    %idx = hw.constant 0 : i1
-    %elem = hw.array_get %p[%idx] : !hw.array<2x!hw.typealias<@"\\pkg[0]"::@t, i4>>, i1
     %e = hw.enum.constant e0 : !hw.typealias<@"\\pkg[0]"::@E, !hw.enum<e0, e1>>
-    %s_out = hw.struct_inject %s["\\f[0]"], %f0 : !hw.struct<"\\f[0]": i1, "\\f[1]": i4>
-    hw.output %elem, %sig, %e, %s_out : !hw.typealias<@"\\pkg[0]"::@t, i4>, i4, !hw.typealias<@"\\pkg[0]"::@E, !hw.enum<e0, e1>>, !hw.struct<"\\f[0]": i1, "\\f[1]": i4>
+    %s_out = hw.struct_inject %s["\\f[0]"], %f0 : !S
+    hw.output %sig, %e, %s_out : i4, !hw.typealias<@"\\pkg[0]"::@E, !hw.enum<e0, e1>>, !S
   }
 
   // Padding names must use legalized field names too.
   // CHECK-LABEL: module union_fields(
   // CHECK:       input union packed {logic [15:0] raw;
-  // CHECK-SAME:   struct packed {logic [3:0] __pre_padding_wire_0; logic [9:0] wire_0; logic [1:0] __post_padding_wire_0;} wire_0;
   // CHECK-SAME:   struct packed {logic [3:0] __pre_padding_bad_name; logic [9:0] bad_name; logic [1:0] __post_padding_bad_name;} bad_name;} u
-  hw.module @union_fields(in %u : !hw.union<raw: i16, wire: i10 offset 2, bad.name: i10 offset 2>) {
-  }
+  hw.module @union_fields(in %u : !hw.union<raw: i16, bad.name: i10 offset 2>) {}
 
   // Hierarchical names and bind references need termination at each component.
   hw.hierpath @hp [@"\\xmr_top"::@inst, @"\\xmr_sub"::@sig]

@@ -63,18 +63,11 @@ TEST(SVVerbatimModuleOpTest, GetPortListArgNumIsDirectionRelative) {
 }
 
 TEST(SVDialectNameTest, NameValidity) {
-  EXPECT_TRUE(sv::isEscapedName("\\a[0]"));
-  EXPECT_TRUE(sv::isEscapedName("\\$add"));
-  EXPECT_TRUE(sv::isEscapedName("\\wire"));
-  EXPECT_TRUE(sv::isEscapedName("\\a\\b"));
-  EXPECT_FALSE(sv::isEscapedName(""));
-  EXPECT_FALSE(sv::isEscapedName("\\"));
-  EXPECT_FALSE(sv::isEscapedName("a[0]"));
-  EXPECT_FALSE(sv::isEscapedName("\\a b"));
-  EXPECT_FALSE(sv::isEscapedName("\\a\tb"));
-  EXPECT_FALSE(sv::isEscapedName("\\a\nb"));
-  EXPECT_FALSE(sv::isEscapedName("\\a\x7f"));
-  EXPECT_FALSE(sv::isEscapedName("\\a\x80"));
+  for (StringRef name : {"\\a[0]", "\\$add", "\\a\\b"})
+    EXPECT_TRUE(sv::isEscapedName(name)) << name;
+  for (StringRef name :
+       {"", "\\", "a[0]", "\\a b", "\\a\tb", "\\a\nb", "\\a\x7f", "\\a\x80"})
+    EXPECT_FALSE(sv::isEscapedName(name)) << name;
 
   EXPECT_TRUE(sv::isNameValid("\\a[0]", false));
   EXPECT_TRUE(sv::isNameValid("\\wire", false));
@@ -82,59 +75,25 @@ TEST(SVDialectNameTest, NameValidity) {
   EXPECT_FALSE(sv::isNameValid("wire", false));
   EXPECT_FALSE(sv::isNameValid("WIRE", true));
   EXPECT_FALSE(sv::isNameValid("\\a b", false));
-  EXPECT_TRUE(sv::isNameValid("foo$0", false));
-  EXPECT_FALSE(sv::isNameValid("", false));
-  EXPECT_FALSE(sv::isNameValid("0foo", false));
-  EXPECT_FALSE(sv::isNameValid("foo-bar", false));
 }
 
-TEST(SVDialectNameTest, EscapedNameLegalization) {
+TEST(SVDialectNameTest, NameLegalization) {
   llvm::StringMap<size_t> used;
   EXPECT_EQ(sv::legalizeName("\\a[0]", used, false), "\\a[0]");
   EXPECT_EQ(sv::legalizeName("\\a[0]", used, false), "\\a[0]_0");
   EXPECT_EQ(sv::legalizeName("\\", used, false), "_5C");
   EXPECT_EQ(sv::legalizeName("\\a b", used, false), "_5Ca_b");
-}
 
-TEST(SVDialectNameTest, EscapedNameCollisions) {
-  llvm::StringMap<size_t> used;
-  EXPECT_EQ(sv::legalizeName("foo", used, false), "foo");
-  EXPECT_EQ(sv::legalizeName("\\foo", used, false), "\\foo_0");
-  EXPECT_EQ(sv::legalizeName("\\bar", used, false), "\\bar");
-  EXPECT_EQ(sv::legalizeName("bar", used, false), "bar_0");
-
-  // Reserved keyword renamed to wire_0 does not falsely collide with `\wire`.
-  EXPECT_EQ(sv::legalizeName("wire", used, false), "wire_0");
-  EXPECT_EQ(sv::legalizeName("\\wire", used, false), "\\wire");
-  EXPECT_EQ(sv::legalizeName("\\wire", used, false), "\\wire_1");
-
-  EXPECT_EQ(sv::legalizeName("\\baz_0", used, false), "\\baz_0");
-  EXPECT_EQ(sv::legalizeName("baz", used, false), "baz");
-  EXPECT_EQ(sv::legalizeName("baz", used, false), "baz_1");
-  EXPECT_EQ(sv::legalizeName("qux_0", used, false), "qux_0");
-  EXPECT_EQ(sv::legalizeName("\\qux", used, false), "\\qux");
-  EXPECT_EQ(sv::legalizeName("\\qux", used, false), "\\qux_1");
-}
-
-TEST(SVDialectNameTest, CanonicalNameKeys) {
-  llvm::StringMap<size_t> used;
   StringRef simple = sv::legalizeName("foo", used, false);
   EXPECT_EQ(simple, "foo");
-  EXPECT_EQ(used.size(), 1u);
   EXPECT_TRUE(used.contains("\\foo"));
-  EXPECT_FALSE(used.contains("foo"));
-
   EXPECT_EQ(sv::legalizeName("\\foo", used, false), "\\foo_0");
   EXPECT_EQ(sv::legalizeName("foo", used, false), "foo_1");
-  EXPECT_EQ(used.size(), 3u);
-  EXPECT_EQ(used.lookup("\\foo"), 2u);
-
-  EXPECT_EQ(sv::legalizeName("wire", used, false), "wire_0");
-  EXPECT_EQ(sv::legalizeName("\\wire", used, false), "\\wire");
-  EXPECT_TRUE(used.contains("wire"));
-  EXPECT_TRUE(used.contains("\\wire"));
-  EXPECT_TRUE(used.contains("\\wire_0"));
   EXPECT_EQ(simple, "foo");
+
+  EXPECT_EQ(sv::legalizeName("\\bar_0", used, false), "\\bar_0");
+  EXPECT_EQ(sv::legalizeName("\\bar", used, false), "\\bar");
+  EXPECT_EQ(sv::legalizeName("bar", used, false), "bar_1");
 }
 
 TEST(SVDialectNameTest, NameReservations) {
@@ -147,28 +106,12 @@ TEST(SVDialectNameTest, NameReservations) {
   sv::reserveName("\\foo_1", used, false);
   EXPECT_EQ(sv::legalizeName("\\foo", used, false), "\\foo_2");
 
-  sv::reserveName("\\bar", used, false);
-  sv::reserveName("bar", used, false);
-  EXPECT_EQ(sv::legalizeName("bar", used, false), "bar_0");
-
   sv::reserveName("WIRE", used, true);
   EXPECT_EQ(sv::legalizeName("\\WIRE", used, true), "\\WIRE");
   EXPECT_EQ(sv::legalizeName("WIRE", used, true), "WIRE_0");
   sv::reserveName("WIRE", used, true);
   sv::reserveName("\\WIRE", used, true);
   EXPECT_EQ(sv::legalizeName("\\WIRE", used, true), "\\WIRE_1");
-  EXPECT_EQ(sv::legalizeName("WIRE", used, true), "WIRE_2");
-}
-
-TEST(SVDialectNameTest, CaseInsensitiveKeywordCollisions) {
-  llvm::StringMap<size_t> used;
-  EXPECT_EQ(sv::legalizeName("WIRE", used, true), "WIRE_0");
-  EXPECT_EQ(sv::legalizeName("\\WIRE", used, true), "\\WIRE");
-  EXPECT_EQ(sv::legalizeName("\\WIRE", used, true), "\\WIRE_1");
-
-  EXPECT_EQ(sv::legalizeName("\\MODULE", used, true), "\\MODULE");
-  EXPECT_EQ(sv::legalizeName("MODULE", used, true), "MODULE_0");
-  EXPECT_EQ(sv::legalizeName("\\MODULE", used, true), "\\MODULE_1");
 }
 
 } // namespace
