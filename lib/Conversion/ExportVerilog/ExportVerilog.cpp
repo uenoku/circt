@@ -121,20 +121,18 @@ struct SubExprInfo {
         endsWithEscapedId(endsWithEscapedId) {}
 };
 
-/// Return true if the text of a single token ends with an escaped identifier.
-/// An escaped identifier extends to the next whitespace, so this is the case
-/// iff the last whitespace-separated word contains a backslash (e.g. `\a`,
-/// `pkg::\a`, `x.\a`). String literals are always emitted as a single token,
-/// so a token starting with a quote never does.
-static bool endsWithEscapedNameToken(StringRef text) {
-  if (text.starts_with('"'))
-    return false;
-  auto wordStart = text.find_last_of(" \t\n\v\f\r");
-  StringRef lastWord =
-      wordStart == StringRef::npos ? text : text.drop_front(wordStart + 1);
-  auto escapeStart = lastWord.find('\\');
-  return escapeStart != StringRef::npos &&
-         sv::isEscapedName(lastWord.drop_front(escapeStart));
+/// Token requesting termination of an escaped identifier that ends text which
+/// was printed as a single token together with other text, e.g. a parameter
+/// expression `1 + \N`. It is a non-breaking single space, which is also valid
+/// if passed straight to the PrettyPrinter, as break spaces are only printed
+/// before following text.
+static BreakToken getEscapedIdTerminator() {
+  return BreakToken(1, 0, /*neverbreak=*/true);
+}
+
+static bool isEscapedIdTerminator(const Token &t) {
+  auto *b = dyn_cast<BreakToken>(&t);
+  return b && b->neverbreak() && b->spaces() == 1;
 }
 
 /// Print \p name to \p os, followed by the terminating space required by
@@ -1057,13 +1055,14 @@ namespace {
 /// PrettyPrinter front-end used by ExportVerilog.
 ///
 /// IEEE 1800 requires an escaped identifier to be terminated by whitespace.
-/// Names are emitted as their own tokens, so this inspects each string token
-/// and, if it ends with an escaped identifier, makes sure whitespace precedes
-/// the next non-whitespace text: a following string gets a leading space and a
-/// following zero-width break becomes a single-space break. Nothing is added if
-/// whitespace or a line break follows anyway, so this never produces double or
-/// trailing spaces. An explicit `PP::neverbreak` suppresses the terminator;
-/// this is used for verbatim text, which must be emitted unchanged.
+/// Names are emitted as their own tokens, so after a string token that is an
+/// escaped identifier (or an explicit `getEscapedIdTerminator()`), this makes
+/// sure whitespace precedes the next non-whitespace text: a following string
+/// gets a leading space and a following zero-width break becomes a single-space
+/// break. Nothing is added if whitespace or a line break follows anyway, so
+/// this never produces double or trailing spaces. An explicit `PP::neverbreak`
+/// suppresses the terminator; this is used for verbatim text, which must be
+/// emitted unchanged.
 class VerilogPrettyPrinter {
 public:
   VerilogPrettyPrinter(llvm::raw_ostream &os, uint32_t margin)
@@ -1111,6 +1110,10 @@ private:
   /// Append \p t to \p out, preceded by escaped identifier termination if
   /// needed.
   void process(Token t, SmallVectorImpl<Token> &out) {
+    if (isEscapedIdTerminator(t)) {
+      pendingEscapedIdTerminator = true;
+      return;
+    }
     if (pendingEscapedIdTerminator) {
       if (auto *s = dyn_cast<StringToken>(&t)) {
         if (!s->text().empty()) {
@@ -1126,7 +1129,7 @@ private:
       }
     }
     if (auto *s = dyn_cast<StringToken>(&t))
-      if (endsWithEscapedNameToken(s->text()))
+      if (sv::isEscapedName(s->text()))
         pendingEscapedIdTerminator = true;
     out.push_back(t);
   }
@@ -1664,6 +1667,27 @@ public:
   SubExprInfo printParamValue(Attribute value, raw_ostream &os,
                               VerilogPrecedence parenthesizeIfLooserThan,
                               function_ref<InFlightDiagnostic()> emitError);
+
+  /// Emit a parameter attribute expression as a single token, terminating a
+  /// trailing escaped identifier.
+  template <typename PPS>
+  SubExprInfo emitParamValue(PPS &ps, Attribute value,
+                             VerilogPrecedence parenthesizeIfLooserThan,
+                             function_ref<InFlightDiagnostic()> emitError) {
+    auto info = ps.invokeWithStringOS([&](auto &os) {
+      return printParamValue(value, os, parenthesizeIfLooserThan, emitError);
+    });
+    if (info.endsWithEscapedId)
+      ps << getEscapedIdTerminator();
+    return info;
+  }
+
+  template <typename PPS>
+  SubExprInfo emitParamValue(PPS &ps, Attribute value,
+                             function_ref<InFlightDiagnostic()> emitError) {
+    return emitParamValue(ps, value, VerilogPrecedence::LowestPrecedence,
+                          emitError);
+  }
 
   /// Emit a reference to an enum field, qualified with its package if needed.
   /// The package and field names are emitted as separate tokens.
@@ -3413,10 +3437,8 @@ SubExprInfo ExprEmitter::visitTypeOp(ParamValueOp op) {
   if (hasSVAttributes(op))
     emitError(op, "SV attributes emission is unimplemented for the op");
 
-  return ps.invokeWithStringOS([&](auto &os) {
-    return emitter.printParamValue(op.getValue(), os, [&]() {
-      return op->emitOpError("invalid parameter use");
-    });
+  return emitter.emitParamValue(ps, op.getValue(), [&]() {
+    return op->emitOpError("invalid parameter use");
   });
 }
 
@@ -5342,10 +5364,8 @@ LogicalResult StmtEmitter::visitSV(GenerateCaseOp op) {
   startStatement();
   ps.addCallback({op, true});
   ps << "case (";
-  ps.invokeWithStringOS([&](auto &os) {
-    emitter.printParamValue(
-        op.getCond(), os, VerilogPrecedence::Selection,
-        [&]() { return op->emitOpError("invalid case parameter"); });
+  emitter.emitParamValue(ps, op.getCond(), VerilogPrecedence::Selection, [&]() {
+    return op->emitOpError("invalid case parameter");
   });
   ps << ")";
   setPendingNewline();
@@ -5372,11 +5392,9 @@ LogicalResult StmtEmitter::visitSV(GenerateCaseOp op) {
       if (!isa<mlir::TypedAttr>(patternAttr))
         ps << "default";
       else
-        ps.invokeWithStringOS([&](auto &os) {
-          emitter.printParamValue(
-              patternAttr, os, VerilogPrecedence::LowestPrecedence,
-              [&]() { return op->emitOpError("invalid case value"); });
-        });
+        emitter.emitParamValue(
+            ps, patternAttr, VerilogPrecedence::LowestPrecedence,
+            [&]() { return op->emitOpError("invalid case value"); });
 
       StringRef legalName =
           legalizeName(cast<StringAttr>(caseNames[i]).getValue(), nextGenIds,
@@ -5409,11 +5427,9 @@ LogicalResult StmtEmitter::visitSV(GenerateForOp op) {
     emitAssignLike(
         [&]() { ps << "genvar" << PP::nbsp << PPExtString(inductionVarName); },
         [&]() {
-          ps.invokeWithStringOS([&](auto &os) {
-            emitter.printParamValue(
-                op.getLowerBound(), os, VerilogPrecedence::LowestPrecedence,
-                [&]() { return op->emitOpError("invalid lower bound"); });
-          });
+          emitter.emitParamValue(
+              ps, op.getLowerBound(), VerilogPrecedence::LowestPrecedence,
+              [&]() { return op->emitOpError("invalid lower bound"); });
         },
         PPExtString("="));
     ps << PP::space;
@@ -5421,21 +5437,17 @@ LogicalResult StmtEmitter::visitSV(GenerateForOp op) {
     emitAssignLike(
         [&]() { ps << PPExtString(inductionVarName); },
         [&]() {
-          ps.invokeWithStringOS([&](auto &os) {
-            emitter.printParamValue(
-                op.getUpperBound(), os, VerilogPrecedence::LowestPrecedence,
-                [&]() { return op->emitOpError("invalid upper bound"); });
-          });
+          emitter.emitParamValue(
+              ps, op.getUpperBound(), VerilogPrecedence::LowestPrecedence,
+              [&]() { return op->emitOpError("invalid upper bound"); });
         },
         PPExtString("<"));
     ps << PP::space;
 
     ps << PPExtString(inductionVarName) << PP::nbsp << "+=" << PP::nbsp;
-    ps.invokeWithStringOS([&](auto &os) {
-      emitter.printParamValue(
-          op.getStep(), os, VerilogPrecedence::LowestPrecedence,
-          [&]() { return op->emitOpError("invalid step"); });
-    });
+    emitter.emitParamValue(ps, op.getStep(),
+                           VerilogPrecedence::LowestPrecedence,
+                           [&]() { return op->emitOpError("invalid step"); });
     ps << ") begin";
     StringRef blockName = op.getGenBlockName();
     if (!blockName.empty())
@@ -6074,11 +6086,9 @@ LogicalResult StmtEmitter::visitStmt(InstanceOp op) {
       ps << PPExtString(
           state.globalNames.getParameterVerilogName(moduleOp, param.getName()));
       ps << "(";
-      ps.invokeWithStringOS([&](auto &os) {
-        emitter.printParamValue(param.getValue(), os, [&]() {
-          return op->emitOpError("invalid instance parameter '")
-                 << param.getName().getValue() << "' value";
-        });
+      emitter.emitParamValue(ps, param.getValue(), [&]() {
+        return op->emitOpError("invalid instance parameter '")
+               << param.getName().getValue() << "' value";
       });
       ps << ")";
     }
@@ -6573,10 +6583,8 @@ LogicalResult StmtEmitter::emitDeclaration(Operation *op) {
 
     if (auto localparam = dyn_cast<LocalParamOp>(op)) {
       ps << PP::space << "=" << PP::space;
-      ps.invokeWithStringOS([&](auto &os) {
-        emitter.printParamValue(localparam.getValue(), os, [&]() {
-          return op->emitOpError("invalid localparam value");
-        });
+      emitter.emitParamValue(ps, localparam.getValue(), [&]() {
+        return op->emitOpError("invalid localparam value");
       });
     }
 
@@ -6939,12 +6947,10 @@ void ModuleEmitter::emitParameters(Operation *module, ArrayAttr params) {
 
             if (defaultValue) {
               ps << " = ";
-              ps.invokeWithStringOS([&](auto &os) {
-                printParamValue(defaultValue, os, [&]() {
-                  return module->emitError("parameter '")
-                         << paramAttr.getName().getValue()
-                         << "' has invalid value";
-                });
+              emitParamValue(ps, defaultValue, [&]() {
+                return module->emitError("parameter '")
+                       << paramAttr.getName().getValue()
+                       << "' has invalid value";
               });
             }
           },
