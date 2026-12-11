@@ -252,8 +252,7 @@ struct TechMapperPass : public impl::TechMapperBase<TechMapperPass> {
 
     // Select one fastest inverter for phase adjustments. Patterns refer to
     // this value, which remains immutable throughout the parallel rewrite.
-    // TODO: Revisit inverter selection when required-time propagation and
-    // cut reselection are available.
+    // TODO: Use required times to select cheaper inverters during recovery.
     std::optional<Inverter> fastestInverter;
     SmallVector<std::unique_ptr<CutRewritePattern>> libraryPatterns;
     auto inverterClass =
@@ -356,6 +355,7 @@ struct TechMapperPass : public impl::TechMapperBase<TechMapperPass> {
     options.maxCutInputSize = maxInputSize;
     options.maxCutSizePerRoot = maxCutsPerRoot;
     options.attachDebugTiming = test;
+    options.areaFlowRecovery = true;
     options.npnTable = npnTable.get();
     std::atomic<uint64_t> numCutsCreatedCount = 0;
     std::atomic<uint64_t> numCutSetsCreatedCount = 0;

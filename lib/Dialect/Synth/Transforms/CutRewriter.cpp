@@ -52,9 +52,11 @@
 #include "llvm/Support/LogicalResult.h"
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 
 #define DEBUG_TYPE "synth-cut-rewriter"
 
@@ -120,7 +122,8 @@ uint32_t LogicNetwork::addGate(Operation *op, LogicNetworkGate::Kind kind,
   return index;
 }
 
-LogicalResult LogicNetwork::buildFromBlock(Block *block) {
+LogicalResult LogicNetwork::buildFromBlock(Block *block,
+                                           bool trackExternalUses) {
   // Pre-size vectors to reduce reallocations (rough estimate)
   const size_t estimatedSize =
       block->getArguments().size() + block->getOperations().size();
@@ -152,8 +155,11 @@ LogicalResult LogicNetwork::buildFromBlock(Block *block) {
     }
   };
 
+  SmallVector<Operation *> opaqueOps;
   auto handleOtherResults = [&](Operation *op) {
     recordOpaqueOpFanouts(op);
+    if (trackExternalUses && (op->getNumOperands() || op->getNumRegions()))
+      opaqueOps.push_back(op);
     for (Value result : op->getResults()) {
       if (result.getType().isInteger(1) && !hasIndex(result))
         addPrimaryInput(result);
@@ -268,6 +274,17 @@ LogicalResult LogicNetwork::buildFromBlock(Block *block) {
       return result;
   }
 
+  // Resolve boundary uses after indexing every value, including buffer aliases.
+  // An opaque operation can also observe a logic value inside a region.
+  for (Operation *op : opaqueOps)
+    op->walk([&](Operation *nestedOp) {
+      for (Value operand : nestedOp->getOperands()) {
+        auto it = valueToIndex.find(operand);
+        if (it != valueToIndex.end() && gates[it->second].isLogicGate())
+          externalUses.push_back(it->second);
+      }
+    });
+
   return success();
 }
 
@@ -276,6 +293,7 @@ void LogicNetwork::clear() {
   indexToValue.clear();
   gates.clear();
   fanouts.clear();
+  externalUses.clear();
   // Re-add the constant nodes (index 0 = const0, index 1 = const1)
   gates.emplace_back(nullptr, LogicNetworkGate::Constant);
   gates.emplace_back(nullptr, LogicNetworkGate::Constant);
@@ -306,6 +324,18 @@ static bool compareDelayAndArea(OptimizationStrategy strategy, double newArea,
   if (strategy == OptimizationStrategyTiming)
     return newDelay < oldDelay || (newDelay == oldDelay && newArea < oldArea);
   llvm_unreachable("Unknown mapping strategy");
+}
+
+// The rewriter currently supports single-output patterns. Delays are in
+// pattern-pin order, while the arrivals are in cut-input order.
+static DelayType computeOutputArrivalTime(const MatchResult &match,
+                                          ArrayRef<DelayType> inputArrivals) {
+  DelayType arrival = 0;
+  for (auto [pin, delay] : llvm::enumerate(match.getDelays())) {
+    unsigned input = match.getBinding().getCutInputForPatternInput(pin);
+    arrival = std::max(arrival, inputArrivals[input] + delay);
+  }
+  return arrival;
 }
 
 LogicalResult circt::synth::topologicallySortLogicNetwork(Operation *topOp) {
@@ -779,7 +809,7 @@ const CutRewritePattern *MatchedPattern::getPattern() const {
   return pattern;
 }
 
-double MatchedPattern::getArea() const {
+double MatchedPattern::getAreaFlow() const {
   assert(pattern && "Pattern must be set to get area");
   return areaFlow;
 }
@@ -915,9 +945,10 @@ void CutSet::finalize(
     const auto &bMatched = b->getMatchedPattern();
 
     if (aMatched && bMatched)
-      return compareDelayAndArea(
-          options.strategy, aMatched->getArea(), aMatched->getArrivalTimes(),
-          bMatched->getArea(), bMatched->getArrivalTimes());
+      return compareDelayAndArea(options.strategy, aMatched->getAreaFlow(),
+                                 aMatched->getArrivalTimes(),
+                                 bMatched->getAreaFlow(),
+                                 bMatched->getArrivalTimes());
 
     if (static_cast<bool>(aMatched) != static_cast<bool>(bMatched))
       return static_cast<bool>(aMatched);
@@ -1242,7 +1273,7 @@ LogicalResult CutEnumerator::enumerateCuts(
 
   // Build the flat logic network representation for efficient simulation
   auto &block = topOp->getRegion(0).getBlocks().front();
-  if (failed(logicNetwork.buildFromBlock(&block)))
+  if (failed(logicNetwork.buildFromBlock(&block, options.areaFlowRecovery)))
     return failure();
 
   for (const auto &[index, gate] : llvm::enumerate(logicNetwork.getGates())) {
@@ -1257,6 +1288,140 @@ LogicalResult CutEnumerator::enumerateCuts(
 
   LLVM_DEBUG(llvm::dbgs() << "Cut enumeration completed successfully\n");
   return success();
+}
+
+void CutEnumerator::reselectCutsForAreaFlow() {
+  if (logicNetwork.getExternalUses().empty())
+    return;
+
+  const size_t numNodes = logicNetwork.size();
+  SmallVector<Cut *, 0> selectedCuts(numNodes, nullptr);
+  SmallVector<DelayType, 0> arrivals(numNodes, 0);
+  for (uint32_t index : processingOrder) {
+    if (Cut *cut = cutSets.lookup(index)->getBestMatchedCut()) {
+      selectedCuts[index] = cut;
+      arrivals[index] = cut->getMatchedPattern()->getArrivalTime(0);
+    }
+  }
+
+  SmallVector<unsigned, 0> refs(numNodes, 0);
+  DelayType deadline = 0;
+  for (uint32_t index : logicNetwork.getExternalUses()) {
+    ++refs[index];
+    deadline = std::max(deadline, arrivals[index]);
+  }
+
+  SmallVector<DelayType, 0> requiredTimes(
+      numNodes, std::numeric_limits<DelayType>::max());
+  for (uint32_t index : logicNetwork.getExternalUses())
+    requiredTimes[index] = deadline;
+
+  // The selected cover defines both the initial reference counts and which
+  // timing arcs constrain each input. The deadline stays fixed during recovery.
+  double seedArea = 0;
+  for (uint32_t index : llvm::reverse(processingOrder)) {
+    Cut *cut = selectedCuts[index];
+    if (!cut || !refs[index])
+      continue;
+    const MatchedPattern &match = *cut->getMatchedPattern();
+    seedArea += match.getMatch().area;
+    for (auto [pin, delay] : llvm::enumerate(match.getDelays())) {
+      uint32_t input =
+          cut->inputs[match.getBinding().getCutInputForPatternInput(pin)];
+      ++refs[input];
+      requiredTimes[input] =
+          std::min(requiredTimes[input], requiredTimes[index] - delay);
+    }
+  }
+
+  // When a node enters or leaves the cover, update its selected inputs too.
+  auto updateRefs = [&](const Cut &cut, bool add) {
+    SmallVector<uint32_t> pending(cut.inputs.begin(), cut.inputs.end());
+    while (!pending.empty()) {
+      uint32_t input = pending.pop_back_val();
+      unsigned &count = refs[input];
+      assert((add || count) && "selected cover reference count underflow");
+      bool wasLive = count != 0;
+      if (add)
+        ++count;
+      else
+        --count;
+      Cut *inputCut = selectedCuts[input];
+      if (inputCut && wasLive != (count != 0))
+        llvm::append_range(pending, inputCut->inputs);
+    }
+  };
+
+  SmallVector<double, 0> areaFlows(numNodes, 0);
+  SmallVector<DelayType> inputArrivals;
+  for (uint32_t index : processingOrder) {
+    Cut *current = selectedCuts[index];
+    if (!current)
+      continue;
+
+    Cut *best = nullptr;
+    std::tuple<double, DelayType, double> bestScore;
+    for (Cut *candidate : cutSets.lookup(index)->getCuts()) {
+      const auto &match = candidate->getMatchedPattern();
+      if (!match)
+        continue;
+
+      inputArrivals.clear();
+      for (uint32_t input : candidate->inputs)
+        inputArrivals.push_back(arrivals[input]);
+      DelayType arrival =
+          computeOutputArrivalTime(match->getMatch(), inputArrivals);
+      if (arrival > requiredTimes[index])
+        continue;
+
+      double localArea = match->getMatch().area;
+      double flow = localArea;
+      for (uint32_t input : candidate->inputs) {
+        unsigned fanout = refs[input];
+        // Include the candidate's own use unless the live cut already uses it.
+        if (!refs[index] || !llvm::is_contained(current->inputs, input))
+          ++fanout;
+        assert(fanout && "candidate input must have a reference");
+        flow += areaFlows[input] / fanout;
+      }
+
+      auto score = std::make_tuple(flow, arrival, localArea);
+      if (!best || score < bestScore) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+
+    // The selected cut remains feasible because its input requirements were
+    // propagated before the sweep.
+    assert(best && "no feasible cut during area-flow recovery");
+    if (refs[index] && best != current) {
+      updateRefs(*current, /*add=*/false);
+      updateRefs(*best, /*add=*/true);
+    }
+    selectedCuts[index] = best;
+    areaFlows[index] = std::get<0>(bestScore);
+    arrivals[index] = std::get<1>(bestScore);
+  }
+
+  // Area-flow is a heuristic. Keep the seed when the candidate cover costs
+  // more.
+  double recoveredArea = 0;
+  for (uint32_t index : llvm::reverse(processingOrder))
+    if (refs[index] && selectedCuts[index])
+      recoveredArea +=
+          selectedCuts[index]->getMatchedPattern()->getMatch().area;
+  if (recoveredArea > seedArea)
+    return;
+
+  for (uint32_t index : processingOrder) {
+    if (Cut *cut = selectedCuts[index]) {
+      cutSets.lookup(index)->bestCut = cut;
+      auto &match = *cut->matchedPattern;
+      match.areaFlow = areaFlows[index];
+      match.arrivalTimes.front() = arrivals[index];
+    }
+  }
 }
 
 const CutSet *CutEnumerator::getCutSet(uint32_t index) {
@@ -1391,7 +1556,10 @@ LogicalResult CutRewriter::run(Operation *topOp) {
     return success();
   }
 
-  // Select best cuts and perform mapping
+  if (options.areaFlowRecovery)
+    cutEnumerator.reselectCutsForAreaFlow();
+
+  // Rewrite the selected cover.
   if (failed(runBottomUpRewrite(topOp)))
     return failure();
 
@@ -1452,7 +1620,7 @@ std::optional<MatchedPattern> CutRewriter::patternMatchCut(const Cut &cut) {
     if (!matched)
       continue;
     uint32_t fanout = std::max(1u, network.getFanout(inputIndex));
-    inputAreaFlow += matched->getArea() / static_cast<double>(fanout);
+    inputAreaFlow += matched->getAreaFlow() / static_cast<double>(fanout);
   }
 
   auto computeArrivalTimeAndPickBest = [&](const CutRewritePattern *pattern,
@@ -1460,30 +1628,14 @@ std::optional<MatchedPattern> CutRewriter::patternMatchCut(const Cut &cut) {
                                            MatchBinding binding) {
     matchResult.setBinding(std::move(binding));
     double areaFlow = matchResult.area + inputAreaFlow;
-    SmallVector<DelayType, 1> outputArrivalTimes;
-    // Compute the maximum delay for each output from inputs.
-    for (unsigned outputIndex = 0, outputSize = cut.getOutputSize(network);
-         outputIndex < outputSize; ++outputIndex) {
-      // Compute the arrival time for this output.
-      DelayType outputArrivalTime = 0;
-      auto delays = matchResult.getDelays();
-      for (unsigned inputIndex = 0, inputSize = cut.getInputSize();
-           inputIndex < inputSize; ++inputIndex) {
-        // Delays are in pattern pin order; arrivals are in cut input order.
-        unsigned cutOriginalInput =
-            matchResult.getBinding().getCutInputForPatternInput(inputIndex);
-        outputArrivalTime = std::max(
-            outputArrivalTime, delays[outputIndex * inputSize + inputIndex] +
-                                   inputArrivalTimes[cutOriginalInput]);
-      }
-
-      outputArrivalTimes.push_back(outputArrivalTime);
-    }
+    SmallVector<DelayType, 1> outputArrivalTimes{
+        computeOutputArrivalTime(matchResult, inputArrivalTimes)};
 
     // Update the arrival time
-    if (!bestMatch || compareDelayAndArea(
-                          options.strategy, areaFlow, outputArrivalTimes,
-                          bestMatch->getArea(), bestMatch->getArrivalTimes())) {
+    if (!bestMatch ||
+        compareDelayAndArea(options.strategy, areaFlow, outputArrivalTimes,
+                            bestMatch->getAreaFlow(),
+                            bestMatch->getArrivalTimes())) {
       LLVM_DEBUG({
         llvm::dbgs() << "== Matched Pattern ==============\n";
         llvm::dbgs() << "Matching cut: \n";

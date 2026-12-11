@@ -272,6 +272,9 @@ public:
     return fanouts[index];
   }
 
+  /// Logic values used outside the network, one entry per use.
+  ArrayRef<uint32_t> getExternalUses() const { return externalUses; }
+
   /// Get the total number of nodes in the network.
   size_t size() const { return gates.size(); }
 
@@ -290,7 +293,7 @@ public:
 
   /// Build the logic network from a region/block in topological order.
   /// Returns failure if the IR is not in a valid form.
-  LogicalResult buildFromBlock(Block *block);
+  LogicalResult buildFromBlock(Block *block, bool trackExternalUses = false);
 
   /// Clear the network and reset to initial state.
   void clear();
@@ -307,6 +310,8 @@ private:
 
   /// Fanout count for each node in the network (kept in sync with `gates`).
   llvm::SmallVector<uint32_t> fanouts = {0, 0};
+
+  llvm::SmallVector<uint32_t> externalUses;
 };
 
 /// Describes how a matched pattern's pins bind to a cut.
@@ -441,6 +446,8 @@ private:
 /// cut that was matched, and timing information needed for optimization.
 class MatchedPattern {
 private:
+  friend class CutEnumerator;
+
   const CutRewritePattern *pattern = nullptr; ///< The matched library pattern
   SmallVector<DelayType, 1>
       arrivalTimes; ///< Arrival times of outputs from this pattern
@@ -468,7 +475,7 @@ public:
   const CutRewritePattern *getPattern() const;
 
   /// Get the recursive area flow used to rank this cut.
-  double getArea() const;
+  double getAreaFlow() const;
 
   /// Get the per-input delays used when scoring this match.
   ArrayRef<DelayType> getDelays() const;
@@ -499,6 +506,8 @@ public:
 /// Cuts are used in combinational logic optimization to identify regions that
 /// can be optimized and replaced with more efficient implementations.
 class Cut {
+  friend class CutEnumerator;
+
   /// Cached truth table for this cut.
   /// Computed lazily when first accessed to avoid unnecessary computation.
   mutable std::optional<BinaryTruthTable> truthTable;
@@ -637,6 +646,8 @@ public:
 /// results.
 class CutSet {
 private:
+  friend class CutEnumerator;
+
   llvm::SmallVector<Cut *, 12> cuts; ///< Collection of cuts for this node
   Cut *bestCut = nullptr;
   bool isFrozen = false; ///< Whether cut set is finalized
@@ -692,6 +703,9 @@ struct CutRewriterOptions {
 
   /// Run priority cuts enumeration and dump the cut sets.
   bool testPriorityCuts = false;
+
+  /// Reselect cuts using the mapped cover's fanout and the seed's timing bound.
+  bool areaFlowRecovery = false;
 
   /// Optional lookup table used to accelerate 4-input NPN canonicalization.
   const NPNTable *npnTable = nullptr;
@@ -762,6 +776,9 @@ public:
 
   /// Clear all cut sets and reset the enumerator.
   void clear();
+
+  /// Run one timing-constrained area-flow sweep over retained cuts.
+  void reselectCutsForAreaFlow();
 
   /// Get the cut rewriter options used for this enumeration.
   const CutRewriterOptions &getOptions() const { return options; }
