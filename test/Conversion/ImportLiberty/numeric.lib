@@ -45,6 +45,7 @@ library(test) {
   // group, rather than to input ports. Single-ff cells become modules with
   // a `synth.ff` state element in the body.
   // CHECK-LABEL: hw.module @flop(
+  // CHECK-SAME: in %CLK : i1 {synth.liberty.pin = {clock = "true"}}
   // CHECK: %[[Q:.*]], %[[QN:.*]] = synth.ff %D clock %CLK edge rise : i1, i1
   // CHECK: hw.output %[[Q]] : i1
   cell (flop) {
@@ -218,7 +219,7 @@ library(test) {
 
   // Integrated clock-gating cells carry no ff/latch/statetable group;
   // their behavior is described by clock_gate_* attributes and an internal
-  // node. They lower to a `synth.latch` plus `comb` (no new op needed).
+  // node. They lower to `synth.clock_gate`.
   // CHECK-LABEL: hw.module @icg(
   // CHECK: %[[GCLK:.*]] = synth.clock_gate %CLK enable %ENA level low : i1
   // CHECK: hw.output %[[GCLK]] : i1
@@ -274,8 +275,26 @@ library(test) {
     }
   }
 
-  // `statetable` cells (clock gates) have no state-element op yet and stay
-  // black boxes with the group preserved generically.
+  // Three-state outputs are not driven unconditionally: even with a
+  // `function`, the cell stays a black box instead of lowering to pure
+  // combinational logic (which would drop the high-impedance behavior).
+  // CHECK-LABEL: hw.module.extern @tbuf(
+  cell (tbuf) {
+    pin (A) {
+      direction: input;
+    }
+    pin (EN) {
+      direction: input;
+    }
+    pin (Z) {
+      direction: output;
+      function: "A";
+      three_state: "!EN";
+    }
+  }
+
+  // A `statetable` without clock-gate structure stays a black box with
+  // the group preserved generically.
   // CHECK-LABEL: hw.module.extern @clk_gate(
   // CHECK-SAME: synth.liberty.sequential
   cell (clk_gate) {
@@ -322,6 +341,56 @@ library(test) {
         }
         fall_transition (scalar) {
           values ("2");
+        }
+      }
+    }
+  }
+
+  // `timing_sense` is optional for combinational arcs and defaults to
+  // non-unate when it is omitted.
+  // CHECK-LABEL: hw.module @timing_default_sense(
+  // CHECK-SAME: "non_unate"
+  cell (timing_default_sense) {
+    pin (A) {
+      direction: input;
+    }
+    pin (Z) {
+      direction: output;
+      function: "A";
+      timing () {
+        related_pin: "A";
+        cell_rise (one_by_one) {
+          values ("1");
+        }
+        cell_fall (one_by_one) {
+          values ("1");
+        }
+        rise_transition (one_by_one) {
+          values ("1");
+        }
+        fall_transition (one_by_one) {
+          values ("1");
+        }
+      }
+    }
+  }
+
+  // Constraint timing groups do not describe an NLDM delay arc; they are
+  // valid Liberty and must not be rejected or turned into timing arcs.
+  // CHECK-LABEL: hw.module @constraint_timing(
+  // CHECK-NOT: synth.timing.nldm
+  cell (constraint_timing) {
+    pin (A) {
+      direction: input;
+    }
+    pin (Z) {
+      direction: output;
+      function: "A";
+      timing () {
+        related_pin: "A";
+        timing_type: "setup_rising";
+        rise_constraint (one_by_one) {
+          values ("1");
         }
       }
     }

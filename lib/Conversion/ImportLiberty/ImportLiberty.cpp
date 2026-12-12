@@ -32,6 +32,7 @@
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Tools/mlir-translate/Translation.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/SourceMgr.h"
@@ -511,7 +512,7 @@ private:
                SmallVector<hw::PortInfo> &ports,
                SmallVector<const LibertyGroup *> &pinGroups,
                SmallVector<Attribute> &timingArcs,
-               size_t &numOutputPinMissingFunction);
+               size_t &numOutputPinMissingFunction, bool &hasThreeStateOutput);
 
   LogicalResult buildCellLogic(hw::HWModuleOp moduleOp,
                                ArrayRef<hw::PortInfo> ports,
@@ -1090,7 +1091,8 @@ LogicalResult LibertyParser::collectPorts(
     const llvm::StringMap<const LibertyGroup *> &tableTemplates,
     SmallVector<hw::PortInfo> &ports,
     SmallVector<const LibertyGroup *> &pinGroups,
-    SmallVector<Attribute> &timingArcs, size_t &numOutputPinMissingFunction) {
+    SmallVector<Attribute> &timingArcs, size_t &numOutputPinMissingFunction,
+    bool &hasThreeStateOutput) {
 
   llvm::DenseSet<StringAttr> seenPins;
 
@@ -1111,6 +1113,7 @@ LogicalResult LibertyParser::collectPorts(
     bool internalPin = false;
     SmallVector<NamedAttribute> pinAttrs;
     bool functionExist = false;
+    bool threeStateExist = false;
 
     // Track if this pin has a "function" attribute (only relevant for outputs).
     bool isInOut = false;
@@ -1135,6 +1138,8 @@ LogicalResult LibertyParser::collectPorts(
       }
       if (attr.name == "function")
         functionExist = true;
+      if (attr.name == "three_state")
+        threeStateExist = true;
       pinAttrs.push_back(builder.getNamedAttr(attr.name, attr.value));
     }
 
@@ -1150,6 +1155,10 @@ LogicalResult LibertyParser::collectPorts(
 
     if (dir == hw::ModulePort::Direction::Output && !functionExist)
       ++numOutputPinMissingFunction;
+    // A three-state output is not driven unconditionally, so the cell cannot
+    // lower to pure combinational logic even when it has a `function`.
+    if (dir == hw::ModulePort::Direction::Output && threeStateExist)
+      hasThreeStateOutput = true;
 
     // Build timing arcs for this pin's timing subgroups.
     if (failed(buildTimingArcs(*sub, tableTemplates, timingArcs)))
@@ -1292,6 +1301,16 @@ LogicalResult LibertyParser::buildSequentialCellLogic(
         resolvePinRef(clockedOn.getValue(), clockedOnLoc, portValues);
     if (failed(clockRef))
       return failure();
+    auto clockArg = cast<BlockArgument>(clockRef->first);
+    const auto clockPort =
+        moduleOp.getPortIdForInputId(clockArg.getArgNumber());
+    auto pinAttrName = builder.getStringAttr("synth.liberty.pin");
+    auto attrs =
+        cast<DictionaryAttr>(moduleOp.getInputAttrs(clockArg.getArgNumber()));
+    NamedAttrList pinAttrs(attrs.getAs<DictionaryAttr>(pinAttrName));
+    pinAttrs.set("clock", builder.getStringAttr("true"));
+    moduleOp.setPortAttr(clockPort, pinAttrName,
+                         pinAttrs.getDictionary(builder.getContext()));
     auto edge =
         clockRef->second ? synth::EdgeKind::Fall : synth::EdgeKind::Rise;
 
@@ -1688,9 +1707,8 @@ LogicalResult LibertyParser::buildClockGateCellLogic(
       return emitError(tableGroup->loc, "statetable requires (inputs, "
                                         "statevar) string arguments");
     SmallVector<StringRef> tableInputs;
-    cast<StringAttr>(tableGroup->args[0])
-        .getValue()
-        .split(tableInputs, ' ', -1, false);
+    llvm::SplitString(cast<StringAttr>(tableGroup->args[0]).getValue(),
+                      tableInputs);
     StringRef stateVar = cast<StringAttr>(tableGroup->args[1]).getValue();
     if (tableInputs.empty())
       return emitError(tableGroup->loc, "statetable misses input pins");
@@ -1723,7 +1741,7 @@ LogicalResult LibertyParser::buildClockGateCellLogic(
     StringRef(flat).split(chunks, ',', -1, false);
     for (StringRef chunk : chunks) {
       SmallVector<StringRef> toks;
-      chunk.split(toks, ' ', -1, false);
+      llvm::SplitString(chunk, toks);
       if (toks.size() != tableInputs.size() + 4 ||
           toks[tableInputs.size()] != ":" ||
           toks[tableInputs.size() + 1] != "-" ||
@@ -1800,6 +1818,8 @@ LogicalResult LibertyParser::buildClockGateCellLogic(
     }
     if (latchClock.empty())
       return emitError(tableLoc, "statetable is not a simple latch");
+    if (tableInputs.size() > 10 || nextOf.size() != (1u << tableInputs.size()))
+      return emitError(tableLoc, "incomplete clock-gate statetable");
     if (latchClock != clockPin)
       return emitError(tableLoc, "statetable clock disagrees with clock-gate "
                                  "clock pin");
@@ -1922,9 +1942,10 @@ ParseResult LibertyParser::lowerCell(
   SmallVector<const LibertyGroup *> pinGroups;
   SmallVector<Attribute> timingArcs;
   size_t numOutputPinMissingFunction = 0;
+  bool hasThreeStateOutput = false;
 
   if (failed(collectPorts(group, tableTemplates, ports, pinGroups, timingArcs,
-                          numOutputPinMissingFunction)))
+                          numOutputPinMissingFunction, hasThreeStateOutput)))
     return failure();
 
   // Fix up argNum for inputs
@@ -1965,8 +1986,9 @@ ParseResult LibertyParser::lowerCell(
     }
   }
   bool hasSequentialModel = numFF + numLatch > 0 || hasStatetable;
-  bool hasInOutPort = llvm::any_of(
-      ports, [](const hw::PortInfo &port) { return isa<sv::NetType>(port.type); });
+  bool hasInOutPort = llvm::any_of(ports, [](const hw::PortInfo &port) {
+    return isa<sv::NetType>(port.type);
+  });
   // Integrated clock gates are claimed by pin/cell attributes (not by
   // output functions, which a clock-gate output may not even have). The
   // body builder validates the architecture strictly.
@@ -2014,13 +2036,15 @@ ParseResult LibertyParser::lowerCell(
   // Integrated clock gates get a latch-plus-AND body. Anything the body
   // builder rejects is a hard error, so unseen clock-gate architectures
   // surface instead of silently degrading.
-  if (hasClockGate) {
+  if (hasClockGate && !hasThreeStateOutput) {
     auto moduleOp = hw::HWModuleOp::create(builder, loc, cellNameAttr, ports);
     if (failed(buildClockGateCellLogic(moduleOp, ports, pinGroups, group)))
       return failure();
     if (!timingArcs.empty())
       moduleOp->setAttr("synth.timing.nldm", builder.getArrayAttr(timingArcs));
     attachCellDict(moduleOp);
+    if (!cellDict)
+      moduleOp->setAttr("synth.liberty.cell", builder.getDictionaryAttr({}));
     return success();
   }
 
@@ -2029,8 +2053,8 @@ ParseResult LibertyParser::lowerCell(
   // exotic `next_state` shape) is a hard error, so new Liberty shapes
   // surface instead of silently degrading.
   if (!hasInOutPort && !hasStatetable && !hasClockGate &&
-      numFF + numLatch == 1 && numOutputPinMissingFunction == 0 &&
-      numOutput > 0) {
+      !hasThreeStateOutput && numFF + numLatch == 1 &&
+      numOutputPinMissingFunction == 0 && numOutput > 0) {
     auto moduleOp = hw::HWModuleOp::create(builder, loc, cellNameAttr, ports);
     const LibertyGroup &seqGroup = numFF ? *ffGroup : *latchGroup;
     if (failed(buildSequentialCellLogic(moduleOp, ports, pinGroups, seqGroup,
@@ -2042,13 +2066,10 @@ ParseResult LibertyParser::lowerCell(
     return success();
   }
 
-  // All outputs lack "function", or the cell is sequential but not covered
-  // by the body builders above (`statetable` without clock-gate structure,
-  // multiple state groups, or missing output functions): emit as
-  // hw.module.extern (black box). The sequential groups are preserved as a
-  // generic attribute for inspection; sequential mapping consumes the
-  // executable bodies instead.
-  if (hasSequentialModel ||
+  // All outputs lack "function", the cell is sequential but not covered by
+  // the body builders above, or an output is three-state: emit as
+  // hw.module.extern (black box).
+  if (hasSequentialModel || hasThreeStateOutput ||
       (hasInOutPort && numOutputPinMissingFunction != 0) ||
       numOutputPinMissingFunction == numOutput) {
     auto externOp =
@@ -2249,6 +2270,22 @@ ParseResult LibertyParser::parseExpression(Value &result, StringRef expr,
 } // namespace
 
 namespace circt::liberty {
+LogicalResult importLibertyFile(ModuleOp module, StringRef filename) {
+  std::string errorMessage;
+  auto file = openInputFile(filename, &errorMessage);
+  if (!file)
+    return emitError(UnknownLoc::get(module.getContext())) << errorMessage;
+  llvm::SourceMgr sourceMgr;
+  sourceMgr.AddNewSourceBuffer(std::move(file), SMLoc());
+  MLIRContext *context = module.getContext();
+  context->loadDialect<hw::HWDialect>();
+  context->loadDialect<sv::SVDialect>();
+  context->loadDialect<comb::CombDialect>();
+  context->loadDialect<synth::SynthDialect>();
+  LibertyParser parser(sourceMgr, context, module);
+  return parser.parse();
+}
+
 void registerImportLibertyTranslation() {
   TranslateToMLIRRegistration reg(
       "import-liberty", "Import Liberty file",
