@@ -97,6 +97,135 @@ library(test) {
     }
   }
 
+  // Internal pins are implementation nodes, not module ports.
+  // CHECK-LABEL: hw.module @InternalPin(
+  // CHECK-NOT: in %M0
+  // CHECK: hw.output
+  cell(InternalPin) {
+    pin(A) {
+      direction: input;
+    }
+    pin(M0) {
+      direction: internal;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+    }
+  }
+
+  // CHECK-LABEL: hw.module @BusPin(
+  cell(BusPin) {
+    pin(A) {
+      direction: input;
+    }
+    pin(DATA[0]) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+    }
+  }
+
+  // CHECK-LABEL: hw.module.extern @Flop(
+  // CHECK-SAME: synth.liberty.sequential
+  cell(Flop) {
+    ff("IQ", "IQ_N") {
+      clocked_on: "CLK";
+      next_state: "D";
+    }
+    pin(D) {
+      direction: input;
+    }
+    pin(CLK) {
+      direction: input;
+    }
+    pin(Q) {
+      direction: output;
+      function: "IQ";
+    }
+  }
+
+  // CHECK-LABEL: hw.module.extern @TriState(
+  cell(TriState) {
+    pin(A) {
+      direction: input;
+    }
+    pin(EN) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+      three_state: "!EN";
+    }
+  }
+
+  // CHECK-LABEL: hw.module @ConstraintTiming(
+  // CHECK-NOT: synth.timing.nldm
+  cell(ConstraintTiming) {
+    pin(A) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+      timing() {
+        related_pin: "A";
+        timing_type: "setup_rising";
+        rise_constraint(one_by_one) {
+          values("1");
+        }
+      }
+    }
+  }
+
+  // CHECK-LABEL: hw.module @MissingSemicolon(
+  // CHECK-SAME: synth.liberty.cell = {area = 2.500000e+00 : f64}
+  cell(MissingSemicolon) {
+    area : 2.5
+    pin(A) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+    }
+  }
+
+  lu_table_template(one_by_one) {
+    index_1("0");
+    index_2("0");
+  }
+
+  // CHECK-LABEL: hw.module @ScalarTiming(
+  // CHECK-SAME: "non_unate"
+  cell(ScalarTiming) {
+    pin(A) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+      timing() {
+        related_pin: "A";
+        cell_rise(one_by_one) {
+          values("1");
+        }
+        cell_fall(one_by_one) {
+          values("1");
+        }
+        rise_transition(scalar) {
+          values("2");
+        }
+        fall_transition(scalar) {
+          values("2");
+        }
+      }
+    }
+  }
+
   lu_table_template(delay_template_3x3) {
     index_1("0.1, 0.3, 0.7");
     index_2("0.16, 0.35, 1.43");
@@ -139,4 +268,18 @@ library(test) {
       }
     }
   }
+}
+
+// CHECK-LABEL: hw.module @Orphan(
+// CHECK-SAME: synth.liberty.cell = {area = 3.500000e+00 : f64}
+cell(Orphan) {
+  area : 3.5;
+  pin(A) {
+    direction: input;
+  }
+  pin(Z) {
+    direction: output;
+    function: "A";
+  }
+}
 }

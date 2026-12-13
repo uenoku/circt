@@ -470,7 +470,7 @@ private:
   OpBuilder builder;
 
   // Specific group parsers
-  ParseResult parseLibrary();
+  ParseResult lowerLibrary(LibertyGroup &libertyLib);
   ParseResult parseGroupBody(LibertyGroup &group);
   ParseResult parseStatement(LibertyGroup &parent);
 
@@ -495,7 +495,7 @@ private:
                SmallVector<hw::PortInfo> &ports,
                SmallVector<const LibertyGroup *> &pinGroups,
                SmallVector<Attribute> &timingArcs,
-               size_t &numOutputPinMissingFunction);
+               size_t &numOutputPinMissingFunction, bool &hasThreeStateOutput);
 
   LogicalResult buildCellLogic(hw::HWModuleOp moduleOp,
                                ArrayRef<hw::PortInfo> ports,
@@ -607,7 +607,8 @@ void LibertyLexer::skipWhitespaceAndComments() {
 LibertyToken LibertyLexer::lexIdentifier() {
   const char *start = curPtr;
   while (curPtr < curBuffer.end() &&
-         (isalnum(*curPtr) || *curPtr == '_' || *curPtr == '.'))
+         (isalnum(*curPtr) || *curPtr == '_' || *curPtr == '.' ||
+          *curPtr == '[' || *curPtr == ']'))
     ++curPtr;
   return makeToken(LibertyTokenKind::Identifier, start);
 }
@@ -704,24 +705,52 @@ LibertyToken LibertyLexer::peekToken() {
 //===----------------------------------------------------------------------===//
 
 ParseResult LibertyParser::parse() {
+  // Adopt orphan top-level cells into the preceding library and skip stray
+  // braces, as seen in shipped PDK splices.
+  SmallVector<std::unique_ptr<LibertyGroup>> libraries;
   while (lexer.peekToken().kind != LibertyTokenKind::EndOfFile) {
     auto token = lexer.peekToken();
-    // Skip any stray tokens that aren't valid group starts
-    if (token.kind != LibertyTokenKind::Identifier ||
-        token.spelling != "library") {
-      return emitError(token.location, "expected `library` keyword");
+    if (token.kind == LibertyTokenKind::RBrace) {
+      emitWarning(token.location, "stray '}' at top level; skipping");
+      lexer.nextToken();
+      continue;
     }
-    lexer.nextToken();
-    if (parseLibrary())
-      return failure();
+    if (token.kind != LibertyTokenKind::Identifier)
+      return emitError(token.location, "expected `library` keyword");
+    if (token.spelling == "library") {
+      lexer.nextToken();
+      auto lib = std::make_unique<LibertyGroup>();
+      lib->name = "library";
+      lib->loc = token.location;
+      if (parseGroupBody(*lib))
+        return failure();
+      libraries.push_back(std::move(lib));
+      continue;
+    }
+    if (token.spelling == "cell") {
+      if (libraries.empty())
+        return emitError(token.location, "expected `library` keyword");
+      emitWarning(token.location, "top-level `cell` outside any `library` "
+                                  "group; adopting into the preceding "
+                                  "library");
+      lexer.nextToken();
+      auto orphan = std::make_unique<LibertyGroup>();
+      orphan->name = "cell";
+      orphan->loc = token.location;
+      if (parseGroupBody(*orphan))
+        return failure();
+      libraries.back()->subGroups.push_back(std::move(orphan));
+      continue;
+    }
+    return emitError(token.location, "expected `library` keyword");
   }
+  for (auto &lib : libraries)
+    if (lowerLibrary(*lib))
+      return failure();
   return success();
 }
 
-ParseResult LibertyParser::parseLibrary() {
-  LibertyGroup libertyLib;
-  if (parseGroupBody(libertyLib))
-    return failure();
+ParseResult LibertyParser::lowerLibrary(LibertyGroup &libertyLib) {
 
   // First Pass: collect lu_table_template groups by name so they can be
   // referenced during NLDM table parsing in lowerCell. Liberty tables
@@ -837,20 +866,32 @@ ParseResult LibertyParser::parseNLDMTable(
       parseList(group, "index_2", index2) || parseList(group, "values", values))
     return failure();
 
+  bool isScalar = false;
   if (!group.args.empty()) {
     auto templateName = dyn_cast<StringAttr>(group.args[0]);
     if (!templateName)
       return emitError(group.loc, "NLDM table template name must be a string");
 
-    auto it = tableTemplates.find(templateName.getValue());
-    if (it == tableTemplates.end())
-      return emitError(group.loc, "unknown NLDM table template '")
-             << templateName.getValue() << "'";
+    isScalar = templateName.getValue() == "scalar";
+    if (!isScalar) {
+      auto it = tableTemplates.find(templateName.getValue());
+      if (it == tableTemplates.end())
+        return emitError(group.loc, "unknown NLDM table template '")
+               << templateName.getValue() << "'";
 
-    if (index1.empty() && parseList(*it->second, "index_1", index1))
-      return failure();
-    if (index2.empty() && parseList(*it->second, "index_2", index2))
-      return failure();
+      if (index1.empty() && parseList(*it->second, "index_1", index1))
+        return failure();
+      if (index2.empty() && parseList(*it->second, "index_2", index2))
+        return failure();
+    }
+  }
+
+  // Scalar templates represent a constant; model them as a 1x1 table.
+  if (isScalar) {
+    if (index1.empty())
+      index1.push_back(0.0);
+    if (index2.empty())
+      index2.push_back(0.0);
   }
 
   if (index1.empty())
@@ -890,13 +931,38 @@ LogicalResult LibertyParser::buildTimingArcs(
     if (child->name != "timing")
       continue;
 
+    // Constraint timing groups are valid but are not NLDM delay arcs.
+    bool hasNLDMTable = llvm::any_of(child->subGroups, [](const auto &table) {
+      return isNLDMTableGroup(table->name);
+    });
+    if (!hasNLDMTable)
+      continue;
+
+    // Leave partial typed arcs in the generic representation.
+    bool hasAllNLDMTables = llvm::all_of(
+        ArrayRef<StringRef>{"cell_rise", "cell_fall", "rise_transition",
+                            "fall_transition"},
+        [&](StringRef name) {
+          return llvm::any_of(child->subGroups, [&](const auto &table) {
+            return table->name == name;
+          });
+        });
+    if (!hasAllNLDMTables && child->getAttribute("timing_type").first)
+      continue;
+
     auto relatedPin =
         dyn_cast_or_null<StringAttr>(child->getAttribute("related_pin").first);
-    auto timingSense =
-        dyn_cast_or_null<StringAttr>(child->getAttribute("timing_sense").first);
-    if (!relatedPin || !timingSense)
-      return emitError(child->loc,
-                       "timing related_pin and timing_sense must be strings");
+    if (!relatedPin)
+      return emitError(child->loc, "timing related_pin must be a string");
+
+    // Liberty defaults a missing timing_sense to non_unate.
+    auto [timingSenseAttr, timingSenseLoc] =
+        child->getAttribute("timing_sense");
+    StringAttr timingSense = dyn_cast_or_null<StringAttr>(timingSenseAttr);
+    if (!timingSenseAttr)
+      timingSense = builder.getStringAttr("non_unate");
+    else if (!timingSense)
+      return emitError(timingSenseLoc, "timing_sense must be a string");
 
     synth::NLDMTableAttr cellRise, cellFall, riseTransition, fallTransition;
     for (const auto &table : child->subGroups) {
@@ -934,7 +1000,8 @@ LogicalResult LibertyParser::collectPorts(
     const llvm::StringMap<const LibertyGroup *> &tableTemplates,
     SmallVector<hw::PortInfo> &ports,
     SmallVector<const LibertyGroup *> &pinGroups,
-    SmallVector<Attribute> &timingArcs, size_t &numOutputPinMissingFunction) {
+    SmallVector<Attribute> &timingArcs, size_t &numOutputPinMissingFunction,
+    bool &hasThreeStateOutput) {
 
   llvm::DenseSet<StringAttr> seenPins;
 
@@ -943,7 +1010,6 @@ LogicalResult LibertyParser::collectPorts(
     if (sub->name != "pin")
       continue;
 
-    pinGroups.push_back(sub.get());
     if (sub->args.empty())
       return emitError(sub->loc, "pin missing name");
 
@@ -953,8 +1019,10 @@ LogicalResult LibertyParser::collectPorts(
                        "redefinition of pin '" + pinName.getValue() + "'");
 
     std::optional<hw::ModulePort::Direction> dir;
+    bool internalPin = false;
     SmallVector<NamedAttribute> pinAttrs;
     bool functionExist = false;
+    bool threeStateExist = false;
 
     // Track if this pin has a "function" attribute (only relevant for outputs).
     bool isInOut = false;
@@ -970,21 +1038,34 @@ LogicalResult LibertyParser::collectPorts(
         else if (val.getValue() == "inout") {
           dir = hw::ModulePort::Direction::Input;
           isInOut = true;
-        } else
+        } else if (val.getValue() == "internal")
+          internalPin = true;
+        else
           return emitError(sub->loc,
                            "pin direction must be input, output, or inout");
         continue;
       }
       if (attr.name == "function")
         functionExist = true;
+      if (attr.name == "three_state")
+        threeStateExist = true;
       pinAttrs.push_back(builder.getNamedAttr(attr.name, attr.value));
     }
+
+    // Internal pins are implementation nodes, not module ports.
+    if (internalPin)
+      continue;
 
     if (!dir)
       return emitError(sub->loc, "pin direction must be specified");
 
+    pinGroups.push_back(sub.get());
+
     if (dir == hw::ModulePort::Direction::Output && !functionExist)
       ++numOutputPinMissingFunction;
+    // A three-state output cannot lower to pure combinational logic.
+    if (dir == hw::ModulePort::Direction::Output && threeStateExist)
+      hasThreeStateOutput = true;
 
     // Build timing arcs for this pin's timing subgroups.
     if (failed(buildTimingArcs(*sub, tableTemplates, timingArcs)))
@@ -1075,9 +1156,10 @@ ParseResult LibertyParser::lowerCell(
   SmallVector<const LibertyGroup *> pinGroups;
   SmallVector<Attribute> timingArcs;
   size_t numOutputPinMissingFunction = 0;
+  bool hasThreeStateOutput = false;
 
   if (failed(collectPorts(group, tableTemplates, ports, pinGroups, timingArcs,
-                          numOutputPinMissingFunction)))
+                          numOutputPinMissingFunction, hasThreeStateOutput)))
     return failure();
 
   // Fix up argNum for inputs
@@ -1089,25 +1171,68 @@ ParseResult LibertyParser::lowerCell(
       p.argNum = 0;
 
   auto loc = lexer.translateLocation(group.loc);
-  auto numOutput = ports.size() - inputIdx;
+  size_t numOutput =
+      static_cast<size_t>(llvm::count_if(ports, [](const hw::PortInfo &port) {
+        return port.dir == hw::ModulePort::Direction::Output;
+      }));
+
+  // Sequential cells reference internal state, so preserve them as externs.
+  bool hasSequentialModel = llvm::any_of(group.subGroups, [](const auto &sub) {
+    return sub->name == "ff" || sub->name == "latch" ||
+           sub->name == "statetable";
+  });
+  bool hasInOutPort = llvm::any_of(ports, [](const hw::PortInfo &port) {
+    return isa<sv::NetType>(port.type);
+  });
+
+  // Preserve unused cell-level attributes for inspection and cost models.
+  DictionaryAttr cellDict;
+  if (!group.attrs.empty()) {
+    SmallVector<NamedAttribute> cellAttrList;
+    for (const auto &attr : group.attrs)
+      cellAttrList.push_back(builder.getNamedAttr(attr.name, attr.value));
+    cellDict = builder.getDictionaryAttr(cellAttrList);
+  }
+  auto attachCellDict = [&](Operation *op) {
+    if (cellDict)
+      op->setAttr("synth.liberty.cell", cellDict);
+  };
 
   // Decide whether to create hw.module (with logic) or hw.module.extern (black
   // box) based on whether output pins have "function" attributes.
   // All outputs must either have "function" or all must lack it.
 
   // Mixed case: some outputs have "function", others don't - error.
-  if (numOutputPinMissingFunction != 0 &&
+  if (!hasSequentialModel && !hasInOutPort &&
+      numOutputPinMissingFunction != 0 &&
       numOutputPinMissingFunction != numOutput)
     return emitError(group.loc, "cell '")
            << cellNameAttr.getValue()
            << "' has mixed output pins with and without 'function' attribute";
 
-  // All outputs lack "function": emit as hw.module.extern (black box).
-  if (numOutputPinMissingFunction == numOutput) {
+  // Emit a black box when the cell has no lowerable body.
+  if (hasSequentialModel || hasThreeStateOutput ||
+      (hasInOutPort && numOutputPinMissingFunction != 0) ||
+      numOutputPinMissingFunction == numOutput) {
     auto externOp =
         hw::HWModuleExternOp::create(builder, loc, cellNameAttr, ports);
     if (!timingArcs.empty())
       externOp->setAttr("synth.timing.nldm", builder.getArrayAttr(timingArcs));
+    attachCellDict(externOp);
+    // Preserve ff/latch/statetable groups for sequential mapping.
+    llvm::StringMap<SmallVector<Attribute>> seqGroups;
+    for (const auto &sub : group.subGroups)
+      if (sub->name == "ff" || sub->name == "latch" ||
+          sub->name == "statetable")
+        seqGroups[sub->name].push_back(convertGroupToAttr(*sub));
+    if (!seqGroups.empty()) {
+      SmallVector<NamedAttribute> seqAttrs;
+      for (auto &it : seqGroups)
+        seqAttrs.push_back(builder.getNamedAttr(
+            it.getKey(), builder.getArrayAttr(it.getValue())));
+      externOp->setAttr("synth.liberty.sequential",
+                        builder.getDictionaryAttr(seqAttrs));
+    }
     return success();
   }
 
@@ -1119,6 +1244,7 @@ ParseResult LibertyParser::lowerCell(
 
   if (!timingArcs.empty())
     moduleOp->setAttr("synth.timing.nldm", builder.getArrayAttr(timingArcs));
+  attachCellDict(moduleOp);
 
   return success();
 }
@@ -1172,6 +1298,18 @@ ParseResult LibertyParser::parseStatement(LibertyGroup &parent) {
     if (parseAttribute(val))
       return failure();
     parent.attrs.emplace_back(name, val, loc);
+    if (lexer.peekToken().kind == LibertyTokenKind::Semi) {
+      lexer.nextToken();
+      return success();
+    }
+    // Recover a missing ';' when the next token starts a statement or ends
+    // the group.
+    if (lexer.peekToken().kind == LibertyTokenKind::Identifier ||
+        lexer.peekToken().kind == LibertyTokenKind::RBrace) {
+      emitWarning(lexer.peekToken().location, "missing ';' after attribute '")
+          << name << "'; assuming terminator";
+      return success();
+    }
     return consume(LibertyTokenKind::Semi, "expected ';'");
   }
 
