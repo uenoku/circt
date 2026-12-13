@@ -470,7 +470,7 @@ private:
   OpBuilder builder;
 
   // Specific group parsers
-  ParseResult parseLibrary();
+  ParseResult lowerLibrary(LibertyGroup &libertyLib);
   ParseResult parseGroupBody(LibertyGroup &group);
   ParseResult parseStatement(LibertyGroup &parent);
 
@@ -704,55 +704,48 @@ LibertyToken LibertyLexer::peekToken() {
 //===----------------------------------------------------------------------===//
 
 ParseResult LibertyParser::parse() {
+  // Adopt orphan top-level cells into the preceding library and skip stray
+  // braces, as seen in shipped PDK splices.
+  SmallVector<std::unique_ptr<LibertyGroup>> libraries;
   while (lexer.peekToken().kind != LibertyTokenKind::EndOfFile) {
     auto token = lexer.peekToken();
-    // Skip any stray tokens that aren't valid group starts
-    if (token.kind != LibertyTokenKind::Identifier ||
-        token.spelling != "library") {
-      return emitError(token.location, "expected `library` keyword");
-    }
-    lexer.nextToken();
-    if (parseLibrary())
-      return failure();
-  }
-  return success();
-}
-
-ParseResult LibertyParser::parseLibrary() {
-  LibertyGroup libertyLib;
-  if (parseGroupBody(libertyLib))
-    return failure();
-
-  // First Pass: collect lu_table_template groups by name so they can be
-  // referenced during NLDM table parsing in lowerCell. Liberty tables
-  // reference templates by name for their index axes e.g.
-  // cell_rise(delay_template_7x7) where the template defines index_1/index_2.
-
-  llvm::StringMap<const LibertyGroup *> tableTemplates;
-  for (const auto &stmt : libertyLib.subGroups)
-    if (stmt->name == "lu_table_template")
-      if (!stmt->args.empty())
-        if (auto name = dyn_cast<StringAttr>(stmt->args[0]))
-          tableTemplates[name.getValue()] = stmt.get();
-
-  // Second Pass: lower cells, passing the template map through for index
-  // lookup.
-  DenseSet<StringAttr> seenCells;
-  for (auto &stmt : libertyLib.subGroups) {
-    if (stmt->name != "cell")
+    if (token.kind == LibertyTokenKind::RBrace) {
+      emitWarning(token.location, "stray '}' at top level; skipping");
+      lexer.nextToken();
       continue;
-    StringAttr cellNameAttr;
-    if (lowerCell(*stmt, cellNameAttr, tableTemplates))
-      return failure();
-    if (!seenCells.insert(cellNameAttr).second)
-      return emitError(stmt->loc, "redefinition of cell '" +
-                                      cellNameAttr.getValue() + "'");
+    }
+    if (token.kind != LibertyTokenKind::Identifier)
+      return emitError(token.location, "expected `library` keyword");
+    if (token.spelling == "library") {
+      lexer.nextToken();
+      auto lib = std::make_unique<LibertyGroup>();
+      lib->name = "library";
+      lib->loc = token.location;
+      if (parseGroupBody(*lib))
+        return failure();
+      libraries.push_back(std::move(lib));
+      continue;
+    }
+    if (token.spelling == "cell") {
+      if (libraries.empty())
+        return emitError(token.location, "expected `library` keyword");
+      emitWarning(token.location, "top-level `cell` outside any `library` "
+                                  "group; adopting into the preceding "
+                                  "library");
+      lexer.nextToken();
+      auto orphan = std::make_unique<LibertyGroup>();
+      orphan->name = "cell";
+      orphan->loc = token.location;
+      if (parseGroupBody(*orphan))
+        return failure();
+      libraries.back()->subGroups.push_back(std::move(orphan));
+      continue;
+    }
+    return emitError(token.location, "expected `library` keyword");
   }
-
-  libertyLib.eraseSubGroup(
-      [](const LibertyGroup &group) { return group.name == "cell"; });
-  auto attr = convertGroupToAttr(libertyLib);
-  module->setAttr("synth.liberty.library", attr);
+  for (auto &lib : libraries)
+    if (lowerLibrary(*lib))
+      return failure();
   return success();
 }
 
@@ -1091,23 +1084,54 @@ ParseResult LibertyParser::lowerCell(
   auto loc = lexer.translateLocation(group.loc);
   auto numOutput = ports.size() - inputIdx;
 
-  // Decide whether to create hw.module (with logic) or hw.module.extern (black
-  // box) based on whether output pins have "function" attributes.
-  // All outputs must either have "function" or all must lack it.
+  // Sequential cells reference internal state, so preserve them as externs.
+  llvm::StringMap<SmallVector<Attribute>> seqGroups;
+  for (const auto &sub : group.subGroups)
+    if (sub->name == "ff" || sub->name == "latch" || sub->name == "statetable")
+      seqGroups[sub->name].push_back(convertGroupToAttr(*sub));
+  bool hasSequentialModel = !seqGroups.empty();
+  bool hasInOutPort = llvm::any_of(ports, [](const hw::PortInfo &port) {
+    return isa<sv::NetType>(port.type);
+  });
+
+  // Preserve unused cell-level attributes for inspection and cost models.
+  DictionaryAttr cellDict;
+  if (!group.attrs.empty()) {
+    SmallVector<NamedAttribute> cellAttrList;
+    for (const auto &attr : group.attrs)
+      cellAttrList.push_back(builder.getNamedAttr(attr.name, attr.value));
+    cellDict = builder.getDictionaryAttr(cellAttrList);
+  }
+  auto attachCellDict = [&](Operation *op) {
+    if (cellDict)
+      op->setAttr("synth.liberty.cell", cellDict);
+  };
 
   // Mixed case: some outputs have "function", others don't - error.
-  if (numOutputPinMissingFunction != 0 &&
+  if (!hasSequentialModel && !hasInOutPort &&
+      numOutputPinMissingFunction != 0 &&
       numOutputPinMissingFunction != numOutput)
     return emitError(group.loc, "cell '")
            << cellNameAttr.getValue()
            << "' has mixed output pins with and without 'function' attribute";
 
-  // All outputs lack "function": emit as hw.module.extern (black box).
-  if (numOutputPinMissingFunction == numOutput) {
+  // Emit a black box when the cell has no lowerable body.
+  if (hasSequentialModel ||
+      (hasInOutPort && numOutputPinMissingFunction != 0) ||
+      numOutputPinMissingFunction == numOutput) {
     auto externOp =
         hw::HWModuleExternOp::create(builder, loc, cellNameAttr, ports);
     if (!timingArcs.empty())
       externOp->setAttr("synth.timing.nldm", builder.getArrayAttr(timingArcs));
+    attachCellDict(externOp);
+    if (!seqGroups.empty()) {
+      SmallVector<NamedAttribute> seqAttrs;
+      for (auto &it : seqGroups)
+        seqAttrs.push_back(builder.getNamedAttr(
+            it.getKey(), builder.getArrayAttr(it.getValue())));
+      externOp->setAttr("synth.liberty.sequential",
+                        builder.getDictionaryAttr(seqAttrs));
+    }
     return success();
   }
 
@@ -1119,6 +1143,7 @@ ParseResult LibertyParser::lowerCell(
 
   if (!timingArcs.empty())
     moduleOp->setAttr("synth.timing.nldm", builder.getArrayAttr(timingArcs));
+  attachCellDict(moduleOp);
 
   return success();
 }
@@ -1172,6 +1197,18 @@ ParseResult LibertyParser::parseStatement(LibertyGroup &parent) {
     if (parseAttribute(val))
       return failure();
     parent.attrs.emplace_back(name, val, loc);
+    if (lexer.peekToken().kind == LibertyTokenKind::Semi) {
+      lexer.nextToken();
+      return success();
+    }
+    // Recover a missing ';' when the next token starts a statement or ends
+    // the group.
+    if (lexer.peekToken().kind == LibertyTokenKind::Identifier ||
+        lexer.peekToken().kind == LibertyTokenKind::RBrace) {
+      emitWarning(lexer.peekToken().location, "missing ';' after attribute '")
+          << name << "'; assuming terminator";
+      return success();
+    }
     return consume(LibertyTokenKind::Semi, "expected ';'");
   }
 
@@ -1235,6 +1272,41 @@ ParseResult LibertyParser::parseExpression(Value &result, StringRef expr,
 }
 
 } // namespace
+
+ParseResult LibertyParser::lowerLibrary(LibertyGroup &libertyLib) {
+
+  // First Pass: collect lu_table_template groups by name so they can be
+  // referenced during NLDM table parsing in lowerCell. Liberty tables
+  // reference templates by name for their index axes e.g.
+  // cell_rise(delay_template_7x7) where the template defines index_1/index_2.
+
+  llvm::StringMap<const LibertyGroup *> tableTemplates;
+  for (const auto &stmt : libertyLib.subGroups)
+    if (stmt->name == "lu_table_template")
+      if (!stmt->args.empty())
+        if (auto name = dyn_cast<StringAttr>(stmt->args[0]))
+          tableTemplates[name.getValue()] = stmt.get();
+
+  // Second Pass: lower cells, passing the template map through for index
+  // lookup.
+  DenseSet<StringAttr> seenCells;
+  for (auto &stmt : libertyLib.subGroups) {
+    if (stmt->name != "cell")
+      continue;
+    StringAttr cellNameAttr;
+    if (lowerCell(*stmt, cellNameAttr, tableTemplates))
+      return failure();
+    if (!seenCells.insert(cellNameAttr).second)
+      return emitError(stmt->loc, "redefinition of cell '" +
+                                      cellNameAttr.getValue() + "'");
+  }
+
+  libertyLib.eraseSubGroup(
+      [](const LibertyGroup &group) { return group.name == "cell"; });
+  auto attr = convertGroupToAttr(libertyLib);
+  module->setAttr("synth.liberty.library", attr);
+  return success();
+}
 
 namespace circt::liberty {
 void registerImportLibertyTranslation() {
