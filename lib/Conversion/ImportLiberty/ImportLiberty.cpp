@@ -495,7 +495,7 @@ private:
                SmallVector<hw::PortInfo> &ports,
                SmallVector<const LibertyGroup *> &pinGroups,
                SmallVector<Attribute> &timingArcs,
-               size_t &numOutputPinMissingFunction);
+               size_t &numOutputPinMissingFunction, bool &hasThreeStateOutput);
 
   LogicalResult buildCellLogic(hw::HWModuleOp moduleOp,
                                ArrayRef<hw::PortInfo> ports,
@@ -607,7 +607,8 @@ void LibertyLexer::skipWhitespaceAndComments() {
 LibertyToken LibertyLexer::lexIdentifier() {
   const char *start = curPtr;
   while (curPtr < curBuffer.end() &&
-         (isalnum(*curPtr) || *curPtr == '_' || *curPtr == '.'))
+         (isalnum(*curPtr) || *curPtr == '_' || *curPtr == '.' ||
+          *curPtr == '[' || *curPtr == ']'))
     ++curPtr;
   return makeToken(LibertyTokenKind::Identifier, start);
 }
@@ -934,7 +935,8 @@ LogicalResult LibertyParser::collectPorts(
     const llvm::StringMap<const LibertyGroup *> &tableTemplates,
     SmallVector<hw::PortInfo> &ports,
     SmallVector<const LibertyGroup *> &pinGroups,
-    SmallVector<Attribute> &timingArcs, size_t &numOutputPinMissingFunction) {
+    SmallVector<Attribute> &timingArcs, size_t &numOutputPinMissingFunction,
+    bool &hasThreeStateOutput) {
 
   llvm::DenseSet<StringAttr> seenPins;
 
@@ -943,7 +945,6 @@ LogicalResult LibertyParser::collectPorts(
     if (sub->name != "pin")
       continue;
 
-    pinGroups.push_back(sub.get());
     if (sub->args.empty())
       return emitError(sub->loc, "pin missing name");
 
@@ -953,8 +954,10 @@ LogicalResult LibertyParser::collectPorts(
                        "redefinition of pin '" + pinName.getValue() + "'");
 
     std::optional<hw::ModulePort::Direction> dir;
+    bool internalPin = false;
     SmallVector<NamedAttribute> pinAttrs;
     bool functionExist = false;
+    bool threeStateExist = false;
 
     // Track if this pin has a "function" attribute (only relevant for outputs).
     bool isInOut = false;
@@ -970,21 +973,34 @@ LogicalResult LibertyParser::collectPorts(
         else if (val.getValue() == "inout") {
           dir = hw::ModulePort::Direction::Input;
           isInOut = true;
-        } else
+        } else if (val.getValue() == "internal")
+          internalPin = true;
+        else
           return emitError(sub->loc,
                            "pin direction must be input, output, or inout");
         continue;
       }
       if (attr.name == "function")
         functionExist = true;
+      if (attr.name == "three_state")
+        threeStateExist = true;
       pinAttrs.push_back(builder.getNamedAttr(attr.name, attr.value));
     }
+
+    // Internal pins are implementation nodes, not module ports.
+    if (internalPin)
+      continue;
 
     if (!dir)
       return emitError(sub->loc, "pin direction must be specified");
 
+    pinGroups.push_back(sub.get());
+
     if (dir == hw::ModulePort::Direction::Output && !functionExist)
       ++numOutputPinMissingFunction;
+    // A three-state output cannot lower to pure combinational logic.
+    if (dir == hw::ModulePort::Direction::Output && threeStateExist)
+      hasThreeStateOutput = true;
 
     // Build timing arcs for this pin's timing subgroups.
     if (failed(buildTimingArcs(*sub, tableTemplates, timingArcs)))
@@ -1075,9 +1091,10 @@ ParseResult LibertyParser::lowerCell(
   SmallVector<const LibertyGroup *> pinGroups;
   SmallVector<Attribute> timingArcs;
   size_t numOutputPinMissingFunction = 0;
+  bool hasThreeStateOutput = false;
 
   if (failed(collectPorts(group, tableTemplates, ports, pinGroups, timingArcs,
-                          numOutputPinMissingFunction)))
+                          numOutputPinMissingFunction, hasThreeStateOutput)))
     return failure();
 
   // Fix up argNum for inputs
@@ -1089,7 +1106,10 @@ ParseResult LibertyParser::lowerCell(
       p.argNum = 0;
 
   auto loc = lexer.translateLocation(group.loc);
-  auto numOutput = ports.size() - inputIdx;
+  size_t numOutput =
+      static_cast<size_t>(llvm::count_if(ports, [](const hw::PortInfo &port) {
+        return port.dir == hw::ModulePort::Direction::Output;
+      }));
 
   // Decide whether to create hw.module (with logic) or hw.module.extern (black
   // box) based on whether output pins have "function" attributes.
@@ -1102,8 +1122,8 @@ ParseResult LibertyParser::lowerCell(
            << cellNameAttr.getValue()
            << "' has mixed output pins with and without 'function' attribute";
 
-  // All outputs lack "function": emit as hw.module.extern (black box).
-  if (numOutputPinMissingFunction == numOutput) {
+  // Emit a black box when the cell has no lowerable body.
+  if (hasThreeStateOutput || numOutputPinMissingFunction == numOutput) {
     auto externOp =
         hw::HWModuleExternOp::create(builder, loc, cellNameAttr, ports);
     if (!timingArcs.empty())

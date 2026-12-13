@@ -97,6 +97,51 @@ library(test) {
     }
   }
 
+  // CHECK-LABEL: hw.module @InternalPin(
+  // CHECK-NOT: in %M0
+  // CHECK: hw.output
+  cell(InternalPin) {
+    pin(A) {
+      direction: input;
+    }
+    pin(M0) {
+      direction: internal;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+    }
+  }
+
+  // CHECK-LABEL: hw.module @BusPin(
+  cell(BusPin) {
+    pin(A) {
+      direction: input;
+    }
+    pin(DATA[0]) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+    }
+  }
+
+  // CHECK-LABEL: hw.module.extern @TriState(
+  cell(TriState) {
+    pin(A) {
+      direction: input;
+    }
+    pin(EN) {
+      direction: input;
+    }
+    pin(Z) {
+      direction: output;
+      function: "A";
+      three_state: "!EN";
+    }
+  }
+
   lu_table_template(delay_template_3x3) {
     index_1("0.1, 0.3, 0.7");
     index_2("0.16, 0.35, 1.43");
