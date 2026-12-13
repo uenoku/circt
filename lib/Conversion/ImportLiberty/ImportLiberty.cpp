@@ -842,15 +842,23 @@ ParseResult LibertyParser::parseNLDMTable(
     if (!templateName)
       return emitError(group.loc, "NLDM table template name must be a string");
 
-    auto it = tableTemplates.find(templateName.getValue());
-    if (it == tableTemplates.end())
-      return emitError(group.loc, "unknown NLDM table template '")
-             << templateName.getValue() << "'";
+    if (templateName.getValue() == "scalar") {
+      // Scalar templates represent a constant; model them as a 1x1 table.
+      if (index1.empty())
+        index1.push_back(0.0);
+      if (index2.empty())
+        index2.push_back(0.0);
+    } else {
+      auto it = tableTemplates.find(templateName.getValue());
+      if (it == tableTemplates.end())
+        return emitError(group.loc, "unknown NLDM table template '")
+               << templateName.getValue() << "'";
 
-    if (index1.empty() && parseList(*it->second, "index_1", index1))
-      return failure();
-    if (index2.empty() && parseList(*it->second, "index_2", index2))
-      return failure();
+      if (index1.empty() && parseList(*it->second, "index_1", index1))
+        return failure();
+      if (index2.empty() && parseList(*it->second, "index_2", index2))
+        return failure();
+    }
   }
 
   if (index1.empty())
@@ -890,13 +898,38 @@ LogicalResult LibertyParser::buildTimingArcs(
     if (child->name != "timing")
       continue;
 
+    // Constraint timing groups are valid but are not NLDM delay arcs.
+    bool hasNLDMTable = llvm::any_of(child->subGroups, [](const auto &table) {
+      return isNLDMTableGroup(table->name);
+    });
+    if (!hasNLDMTable)
+      continue;
+
+    // Leave partial typed arcs in the generic representation.
+    bool hasAllNLDMTables = llvm::all_of(
+        ArrayRef<StringRef>{"cell_rise", "cell_fall", "rise_transition",
+                            "fall_transition"},
+        [&](StringRef name) {
+          return llvm::any_of(child->subGroups, [&](const auto &table) {
+            return table->name == name;
+          });
+        });
+    if (!hasAllNLDMTables && child->getAttribute("timing_type").first)
+      continue;
+
     auto relatedPin =
         dyn_cast_or_null<StringAttr>(child->getAttribute("related_pin").first);
-    auto timingSense =
-        dyn_cast_or_null<StringAttr>(child->getAttribute("timing_sense").first);
-    if (!relatedPin || !timingSense)
-      return emitError(child->loc,
-                       "timing related_pin and timing_sense must be strings");
+    if (!relatedPin)
+      return emitError(child->loc, "timing related_pin must be a string");
+
+    // Liberty defaults a missing timing_sense to non_unate.
+    auto [timingSenseAttr, timingSenseLoc] =
+        child->getAttribute("timing_sense");
+    StringAttr timingSense = dyn_cast_or_null<StringAttr>(timingSenseAttr);
+    if (!timingSenseAttr)
+      timingSense = builder.getStringAttr("non_unate");
+    else if (!timingSense)
+      return emitError(timingSenseLoc, "timing_sense must be a string");
 
     synth::NLDMTableAttr cellRise, cellFall, riseTransition, fallTransition;
     for (const auto &table : child->subGroups) {
