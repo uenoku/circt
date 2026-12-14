@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "circt/Conversion/ImportAIGER.h"
+#include "circt/Conversion/ImportLiberty.h"
 #include "circt/Conversion/SynthToComb.h"
 #include "circt/Dialect/Comb/CombDialect.h"
 #include "circt/Dialect/Comb/CombOps.h"
@@ -175,6 +176,10 @@ static cl::list<std::string> abcCommands("abc-commands",
 static cl::opt<std::string> abcPath("abc-path", cl::desc("Path to ABC"),
                                     cl::value_desc("path"), cl::init("abc"),
                                     cl::cat(mainCategory));
+
+static cl::list<std::string> libertyFilenames(
+    "liberty-files", cl::desc("Liberty library files to import"),
+    cl::CommaSeparated, cl::value_desc("filename"), cl::cat(mainCategory));
 
 static cl::opt<bool>
     ignoreAbcFailures("ignore-abc-failures",
@@ -441,6 +446,18 @@ static LogicalResult executeSynthesis(MLIRContext &context) {
   }
   if (!module)
     return failure();
+
+  // Import Liberty technology libraries into the design module before running
+  // the synthesis pipeline.
+  if (!libertyFilenames.empty()) {
+    auto importTimer = ts.nest("Import Liberty");
+    SmallVector<StringRef> libertyFileRefs(libertyFilenames.begin(),
+                                           libertyFilenames.end());
+    if (failed(circt::liberty::importLibertyFiles(libertyFileRefs, &context,
+                                                  module.get())))
+      return failure();
+  }
+
   // Create the output directory or output file depending on our mode.
   std::optional<std::unique_ptr<llvm::ToolOutputFile>> outputFile;
   std::string errorMessage;

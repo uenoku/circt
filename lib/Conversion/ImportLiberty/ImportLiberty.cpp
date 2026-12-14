@@ -26,6 +26,7 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Threading.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/FileUtilities.h"
 #include "mlir/Support/LogicalResult.h"
@@ -1237,19 +1238,74 @@ ParseResult LibertyParser::parseExpression(Value &result, StringRef expr,
 } // namespace
 
 namespace circt::liberty {
+static void loadRequiredDialects(MLIRContext *context) {
+  context->loadDialect<hw::HWDialect>();
+  context->loadDialect<sv::SVDialect>();
+  context->loadDialect<comb::CombDialect>();
+  context->loadDialect<synth::SynthDialect>();
+}
+
+mlir::LogicalResult importLiberty(llvm::SourceMgr &sourceMgr,
+                                  mlir::MLIRContext *context,
+                                  mlir::ModuleOp module) {
+  LibertyParser parser(sourceMgr, context, module);
+  return parser.parse();
+}
+
+mlir::LogicalResult
+importLibertyFiles(llvm::ArrayRef<llvm::StringRef> filenames,
+                   mlir::MLIRContext *context, mlir::ModuleOp module) {
+  if (filenames.empty())
+    return success();
+
+  // Load the dialects once before parsing in parallel, as loading a dialect is
+  // not safe from multiple threads at the same time.
+  loadRequiredDialects(context);
+
+  struct ParsedInput {
+    StringRef name;
+    OwningOpRef<ModuleOp> mod;
+    llvm::SourceMgr mgr;
+  };
+
+  auto numFiles = filenames.size();
+  SmallVector<ParsedInput> inputs(numFiles);
+  auto loadFile = [&](size_t i) -> LogicalResult {
+    auto &input = inputs[i];
+    input.name = filenames[i];
+    std::string errorMessage;
+    auto file = openInputFile(input.name, &errorMessage);
+    if (!file) {
+      llvm::errs() << errorMessage << "\n";
+      return failure();
+    }
+    input.mgr.AddNewSourceBuffer(std::move(file), SMLoc());
+    input.mod =
+        OwningOpRef<ModuleOp>(ModuleOp::create(UnknownLoc::get(context)));
+    LibertyParser parser(input.mgr, context, input.mod.get());
+    return parser.parse();
+  };
+
+  if (failed(failableParallelForEachN(context, 0, numFiles, loadFile)))
+    return failure();
+
+  // Link the parsed libraries as nested modules in the specified order. Keep
+  // them nested for now so each library retains its own metadata and the
+  // synthesis pipeline does not rewrite the library cell bodies. A later
+  // tech-library mapping pass can flatten or consume these modules.
+  OpBuilder builder = OpBuilder::atBlockEnd(module.getBody());
+  for (auto &input : inputs)
+    builder.insert(input.mod.release().getOperation());
+  return success();
+}
+
 void registerImportLibertyTranslation() {
   TranslateToMLIRRegistration reg(
       "import-liberty", "Import Liberty file",
       [](llvm::SourceMgr &sourceMgr, MLIRContext *context) {
         ModuleOp module = ModuleOp::create(UnknownLoc::get(context));
-        LibertyParser parser(sourceMgr, context, module);
-        // Load required dialects
-        context->loadDialect<hw::HWDialect>();
-        context->loadDialect<sv::SVDialect>();
-        context->loadDialect<comb::CombDialect>();
-        context->loadDialect<synth::SynthDialect>();
-
-        if (failed(parser.parse()))
+        loadRequiredDialects(context);
+        if (failed(importLiberty(sourceMgr, context, module)))
           return OwningOpRef<ModuleOp>();
         return OwningOpRef<ModuleOp>(module);
       },

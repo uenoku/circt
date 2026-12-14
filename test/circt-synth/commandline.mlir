@@ -2,3 +2,4 @@
 
 // CHECK: OVERVIEW: Logic synthesis tool
 // CHECK: --functional-reduction-conflict-limit
+// CHECK: --liberty-files
