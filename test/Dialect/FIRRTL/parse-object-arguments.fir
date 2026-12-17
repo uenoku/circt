@@ -23,14 +23,14 @@ circuit Top:
     input arg: String
     output result: String
     ; CHECK: %[[TYPED:.+]] = firrtl.string "typed"
-    ; CHECK: %[[BARE:.+]] = firrtl.string "bare"
-    ; CHECK: %mixed = firrtl.object.create(%arg, %[[TYPED]], %[[BARE]])
+    ; CHECK: %[[OTHER:.+]] = firrtl.string "other"
+    ; CHECK: %mixed = firrtl.object.create(%arg, %[[TYPED]], %[[OTHER]])
     ; CHECK-NEXT: %[[RESULT:.+]] = firrtl.object.subfield %mixed[result]
     ; CHECK-NEXT: firrtl.propassign %result, %[[RESULT]]
     ; OM: %[[OBJ:.+]] = om.object @TestClass(%basepath, %arg, {{.*}})
     ; OM-NEXT: %[[RESULT:.+]] = om.object.field %[[OBJ]]["result"]
     ; OM-NEXT: om.class.fields %[[RESULT]]
-    object mixed of TestClass(arg, String("typed"), "bare")
+    object mixed of TestClass(arg, String("typed"), String("other"))
     propassign result, mixed.result
 
   ; CHECK-LABEL: firrtl.module @Top
@@ -42,7 +42,7 @@ circuit Top:
     ; CHECK-DAG: %[[C:.+]] = firrtl.string "c"
     ; CHECK: %foo = firrtl.object.create(%[[A]], %[[B]], %[[C]]) : (!firrtl.string, !firrtl.string, !firrtl.string) -> !firrtl.class<@TestClass(in first: !firrtl.string, out result: !firrtl.string, in second: !firrtl.string, in third: !firrtl.string)>
     ; CHECK-NEXT: %[[RESULT:.+]] = firrtl.object.subfield %foo[result]
-    object foo of TestClass("a", "b", "c") @[constructor.fir 10:5]
+    object foo of TestClass(String("a"), String("b"), String("c")) @[constructor.fir 10:5]
     propassign result, foo.result
 
     ; CHECK: %empty = firrtl.object.create() : () -> !firrtl.class<@String()>

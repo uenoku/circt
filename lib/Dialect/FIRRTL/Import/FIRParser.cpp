@@ -2040,12 +2040,6 @@ private:
   ParseResult parseExpLeadingStmt(Value &result, const Twine &message) {
     return parseExpImpl(result, message, /*isLeadingStmt:*/ true);
   }
-  Value emitStringConstant(StringRef spelling) {
-    auto attr = builder.getStringAttr(FIRToken::getStringValue(spelling));
-    return moduleContext.getCachedConstant<StringConstantOp>(
-        builder, attr, builder.getType<StringType>(), attr);
-  }
-
   /// Insert an implicit object- or domain-to-AnyRef cast if required by the
   /// expected type. Leave other values unchanged for the caller to type-check.
   Value emitImplicitAnyRefCast(Value value, Type expectedType) {
@@ -2399,7 +2393,9 @@ ParseResult FIRStmtParser::parseExpImpl(Value &result, const Twine &message,
                    "expected string literal in String expression") ||
         parseToken(FIRToken::r_paren, "expected ')' in String expression"))
       return failure();
-    result = emitStringConstant(spelling);
+    auto attr = builder.getStringAttr(FIRToken::getStringValue(spelling));
+    result = moduleContext.getCachedConstant<StringConstantOp>(
+        builder, attr, builder.getType<StringType>(), attr);
     break;
   }
   case FIRToken::lp_Integer: {
@@ -5300,8 +5296,7 @@ FModuleLike FIRStmtParser::getReferencedModule(SMLoc loc,
 }
 
 /// object ::= 'object' id 'of' id ('(' object_args? ')')? info?
-/// object_args ::= object_arg (',' object_arg)*
-/// object_arg ::= exp | StringLit
+/// object_args ::= exp (',' exp)*
 ParseResult FIRStmtParser::parseObject() {
   auto startTok = consumeToken(FIRToken::kw_object);
   auto startLoc = startTok.getLoc();
@@ -5366,11 +5361,8 @@ ParseResult FIRStmtParser::parseObject() {
 
     locationProcessor.setLoc(loc);
     Value value;
-    if (getToken().is(FIRToken::string)) {
-      value = emitStringConstant(consumeToken().getSpelling());
-    } else if (parseExp(value, "expected object argument expression")) {
+    if (parseExp(value, "expected object argument expression"))
       return failure();
-    }
 
     const auto &element = *nextInput++;
     value = emitImplicitAnyRefCast(value, element.type);
