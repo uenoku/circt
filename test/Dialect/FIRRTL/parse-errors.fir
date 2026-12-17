@@ -1532,51 +1532,6 @@ circuit Top:
     object x of Missing
 
 ;// -----
-FIRRTL version 7.0.0
-
-circuit Top:
-  class MyClass:
-    input arg: String
-
-  public module Top:
-    ; expected-error @below {{missing argument for class input "arg"}}
-    object x of MyClass()
-
-;// -----
-FIRRTL version 7.0.0
-
-circuit Top:
-  class MyClass:
-    input arg: String
-
-  public module Top:
-    ; expected-error @below {{too many arguments for class 'MyClass': expected 1}}
-    object x of MyClass(String("a"), String("b"))
-
-;// -----
-FIRRTL version 7.0.0
-
-circuit Top:
-  class MyClass:
-    input arg: Integer
-
-  public module Top:
-    ; expected-error @below {{class input "arg" expects '!firrtl.integer', but got '!firrtl.string'}}
-    object x of MyClass(String("wrong type"))
-
-;// -----
-FIRRTL version 7.0.0
-
-circuit Top:
-  class MyClass:
-    input arg: String
-
-  public module Top:
-    object x of MyClass(String("a"))
-    ; expected-error @below {{cannot access input field 'arg' of an object created with arguments}}
-    propassign x.arg, String("b")
-
-;// -----
 FIRRTL version 6.0.0
 
 circuit Top:

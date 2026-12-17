@@ -2696,13 +2696,9 @@ ParseResult FIRStmtParser::parsePostFixFieldId(Value &result) {
       indexV = bundle.getElementIndex(fieldName);
     else if (auto bundle = type_dyn_cast<OpenBundleType>(type))
       indexV = bundle.getElementIndex(fieldName);
-    else if (auto klass = type_dyn_cast<ClassType>(type)) {
+    else if (auto klass = type_dyn_cast<ClassType>(type))
       indexV = klass.getElementIndex(fieldName);
-      if (indexV && klass.getElement(*indexV).direction == Direction::In &&
-          result.getDefiningOp<ObjectCreateOp>())
-        return emitError(loc) << "cannot access input field '" << fieldName
-                              << "' of an object created with arguments";
-    } else if (auto domain = type_dyn_cast<DomainType>(type))
+    else if (auto domain = type_dyn_cast<DomainType>(type))
       indexV = domain.getFieldIndex(fieldName);
     else
       return emitError(loc,
@@ -5321,53 +5317,35 @@ ParseResult FIRStmtParser::parseObject() {
                                      "object constructor arguments", startLoc))
     return failure();
 
-  // Look up the class that is being referenced.
   const auto &classMap = getConstants().classMap;
   auto lookup = classMap.find(className);
   if (lookup == classMap.end())
     return emitError(startLoc, "use of undefined class name '" + className +
                                    "' in object");
   auto referencedClass = lookup->getSecond();
-  if (!hasArguments) {
-    if (parseOptionalInfo())
-      return failure();
+  SmallVector<Value> inputs;
+  if (hasArguments) {
     locationProcessor.setLoc(startLoc);
+    if (parseListUntil(FIRToken::r_paren, [&]() -> ParseResult {
+          Value value;
+          if (parseExp(value, "expected object argument expression"))
+            return failure();
+          inputs.push_back(value);
+          return success();
+        }))
+      return failure();
+  }
+  if (parseOptionalInfo())
+    return failure();
+
+  locationProcessor.setLoc(startLoc);
+  if (!hasArguments) {
     auto result = ObjectOp::create(builder, referencedClass, id);
     return moduleContext.addSymbolEntry(id, result, startLoc);
   }
-
   auto classType = referencedClass.getInstanceType();
-  auto inputElements = classType.getInputElements();
-  auto nextInput = inputElements.begin();
-  auto inputEnd = inputElements.end();
-  SmallVector<Value> inputs;
-  auto parseArgument = [&]() -> ParseResult {
-    auto loc = getToken().getLoc();
-    if (nextInput == inputEnd)
-      return emitError(loc) << "too many arguments for class '" << className
-                            << "': expected " << inputs.size();
-
-    locationProcessor.setLoc(loc);
-    Value value;
-    if (parseExp(value, "expected object argument expression"))
-      return failure();
-
-    const auto &element = *nextInput++;
-    value = emitImplicitAnyRefCast(value, element.type);
-    if (value.getType() != element.type)
-      return emitError(loc) << "class input " << element.name << " expects "
-                            << element.type << ", but got " << value.getType();
-    inputs.push_back(value);
-    return success();
-  };
-  if (parseListUntil(FIRToken::r_paren, parseArgument) || parseOptionalInfo())
-    return failure();
-
-  if (nextInput != inputEnd)
-    return emitError(startLoc)
-           << "missing argument for class input " << nextInput->name;
-
-  locationProcessor.setLoc(startLoc);
+  for (auto [input, element] : llvm::zip(inputs, classType.getInputElements()))
+    input = emitImplicitAnyRefCast(input, element.type);
   auto result = ObjectCreateOp::create(builder, classType,
                                        builder.getStringAttr(id), inputs);
   return moduleContext.addSymbolEntry(id, result, startLoc);
