@@ -2040,6 +2040,12 @@ private:
   ParseResult parseExpLeadingStmt(Value &result, const Twine &message) {
     return parseExpImpl(result, message, /*isLeadingStmt:*/ true);
   }
+  Value emitStringConstant(StringRef spelling) {
+    auto attr = builder.getStringAttr(FIRToken::getStringValue(spelling));
+    return moduleContext.getCachedConstant<StringConstantOp>(
+        builder, attr, builder.getType<StringType>(), attr);
+  }
+
   /// Insert an implicit object- or domain-to-AnyRef cast if required by the
   /// expected type. Leave other values unchanged for the caller to type-check.
   Value emitImplicitAnyRefCast(Value value, Type expectedType) {
@@ -2393,9 +2399,7 @@ ParseResult FIRStmtParser::parseExpImpl(Value &result, const Twine &message,
                    "expected string literal in String expression") ||
         parseToken(FIRToken::r_paren, "expected ')' in String expression"))
       return failure();
-    auto attr = builder.getStringAttr(FIRToken::getStringValue(spelling));
-    result = moduleContext.getCachedConstant<StringConstantOp>(
-        builder, attr, builder.getType<StringType>(), attr);
+    result = emitStringConstant(spelling);
     break;
   }
   case FIRToken::lp_Integer: {
@@ -2696,9 +2700,13 @@ ParseResult FIRStmtParser::parsePostFixFieldId(Value &result) {
       indexV = bundle.getElementIndex(fieldName);
     else if (auto bundle = type_dyn_cast<OpenBundleType>(type))
       indexV = bundle.getElementIndex(fieldName);
-    else if (auto klass = type_dyn_cast<ClassType>(type))
+    else if (auto klass = type_dyn_cast<ClassType>(type)) {
       indexV = klass.getElementIndex(fieldName);
-    else if (auto domain = type_dyn_cast<DomainType>(type))
+      if (indexV && klass.getElement(*indexV).direction == Direction::In &&
+          result.getDefiningOp<ObjectCreateOp>())
+        return emitError(loc) << "cannot access input field '" << fieldName
+                              << "' of an object created with arguments";
+    } else if (auto domain = type_dyn_cast<DomainType>(type))
       indexV = domain.getFieldIndex(fieldName);
     else
       return emitError(loc,
@@ -5291,9 +5299,12 @@ FModuleLike FIRStmtParser::getReferencedModule(SMLoc loc,
   return referencedModule;
 }
 
-/// object ::= 'object' id 'of' id info?
+/// object ::= 'object' id 'of' id ('(' object_args? ')')? info?
+/// object_args ::= object_arg (',' object_arg)*
+/// object_arg ::= exp | StringLit
 ParseResult FIRStmtParser::parseObject() {
   auto startTok = consumeToken(FIRToken::kw_object);
+  auto startLoc = startTok.getLoc();
 
   // If this was actually the start of a connect or something else handle
   // that.
@@ -5304,23 +5315,82 @@ ParseResult FIRStmtParser::parseObject() {
     return failure();
 
   StringRef id;
-  StringRef className;
   if (parseId(id, "expected object name") ||
-      parseToken(FIRToken::kw_of, "expected 'of' in object") ||
-      parseId(className, "expected class name") || parseOptionalInfo())
+      parseToken(FIRToken::kw_of, "expected 'of' in object"))
     return failure();
 
-  locationProcessor.setLoc(startTok.getLoc());
+  StringRef className;
+  bool hasArguments;
+  switch (getToken().getKind()) {
+    // The lexer combines some names (e.g. String or add) with an adjacent '('.
+#define TOK_LPKEYWORD(spelling) case FIRToken::lp_##spelling:
+#include "FIRTokenKinds.def"
+    className = consumeToken().getSpelling().drop_back();
+    hasArguments = true;
+    break;
+  default:
+    if (parseId(className, "expected class name"))
+      return failure();
+    hasArguments = consumeIf(FIRToken::l_paren);
+    break;
+  }
+  if (hasArguments && requireFeature(missingSpecFIRVersion,
+                                     "object constructor arguments", startLoc))
+    return failure();
 
   // Look up the class that is being referenced.
   const auto &classMap = getConstants().classMap;
   auto lookup = classMap.find(className);
   if (lookup == classMap.end())
-    return emitError(startTok.getLoc(), "use of undefined class name '" +
-                                            className + "' in object");
+    return emitError(startLoc, "use of undefined class name '" + className +
+                                   "' in object");
   auto referencedClass = lookup->getSecond();
-  auto result = ObjectOp::create(builder, referencedClass, id);
-  return moduleContext.addSymbolEntry(id, result, startTok.getLoc());
+  if (!hasArguments) {
+    if (parseOptionalInfo())
+      return failure();
+    locationProcessor.setLoc(startLoc);
+    auto result = ObjectOp::create(builder, referencedClass, id);
+    return moduleContext.addSymbolEntry(id, result, startLoc);
+  }
+
+  auto classType = referencedClass.getInstanceType();
+  auto inputElements = classType.getInputElements();
+  auto nextInput = inputElements.begin();
+  auto inputEnd = inputElements.end();
+  SmallVector<Value> inputs;
+  auto parseArgument = [&]() -> ParseResult {
+    auto loc = getToken().getLoc();
+    if (nextInput == inputEnd)
+      return emitError(loc) << "too many arguments for class '" << className
+                            << "': expected " << inputs.size();
+
+    locationProcessor.setLoc(loc);
+    Value value;
+    if (getToken().is(FIRToken::string)) {
+      value = emitStringConstant(consumeToken().getSpelling());
+    } else if (parseExp(value, "expected object argument expression")) {
+      return failure();
+    }
+
+    const auto &element = *nextInput++;
+    value = emitImplicitAnyRefCast(value, element.type);
+    if (value.getType() != element.type)
+      return emitError(loc) << "class input " << element.name << " expects "
+                            << element.type << ", but got " << value.getType();
+    inputs.push_back(value);
+    return success();
+  };
+  if (parseListUntil(FIRToken::r_paren, parseArgument) || parseOptionalInfo())
+    return failure();
+
+  if (nextInput != inputEnd)
+    return emitError(startLoc)
+           << "missing argument for class input " << nextInput->name;
+
+  locationProcessor.setLoc(startLoc);
+  auto result = ObjectCreateOp::create(builder, classType,
+                                       builder.getStringAttr(id), inputs);
+  return moduleContext.addSymbolEntry(id, result, startLoc);
 }
 
 /// cmem ::= 'cmem' id ':' type info?
