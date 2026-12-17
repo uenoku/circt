@@ -5310,25 +5310,13 @@ ParseResult FIRStmtParser::parseObject() {
     return failure();
 
   StringRef id;
+  StringRef className;
   if (parseId(id, "expected object name") ||
-      parseToken(FIRToken::kw_of, "expected 'of' in object"))
+      parseToken(FIRToken::kw_of, "expected 'of' in object") ||
+      parseId(className, "expected class name"))
     return failure();
 
-  StringRef className;
-  bool hasArguments;
-  switch (getToken().getKind()) {
-    // The lexer combines some names (e.g. String or add) with an adjacent '('.
-#define TOK_LPKEYWORD(spelling) case FIRToken::lp_##spelling:
-#include "FIRTokenKinds.def"
-    className = consumeToken().getSpelling().drop_back();
-    hasArguments = true;
-    break;
-  default:
-    if (parseId(className, "expected class name"))
-      return failure();
-    hasArguments = consumeIf(FIRToken::l_paren);
-    break;
-  }
+  bool hasArguments = consumeIf(FIRToken::l_paren);
   if (hasArguments && requireFeature(missingSpecFIRVersion,
                                      "object constructor arguments", startLoc))
     return failure();

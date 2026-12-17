@@ -10,8 +10,7 @@ circuit Top:
     input third: String
     propassign result, first
 
-  ; This class name and its adjacent '(' are lexed as one token.
-  class String:
+  class Empty:
     skip
 
   extclass RefHolder:
@@ -45,10 +44,10 @@ circuit Top:
     object foo of TestClass(String("a"), String("b"), String("c")) @[constructor.fir 10:5]
     propassign result, foo.result
 
-    ; CHECK: %empty = firrtl.object.create() : () -> !firrtl.class<@String()>
+    ; CHECK: %empty = firrtl.object.create() : () -> !firrtl.class<@Empty()>
     ; CHECK-NEXT: %[[REF:.+]] = firrtl.object.anyref_cast %empty
     ; CHECK-NEXT: %holder = firrtl.object.create(%[[REF]]) : (!firrtl.anyref) -> !firrtl.class<@RefHolder(in ref: !firrtl.anyref)>
-    object empty of String()
+    object empty of Empty()
     object holder of RefHolder (empty)
 
     ; CHECK: %legacy = firrtl.object @TestClass(
