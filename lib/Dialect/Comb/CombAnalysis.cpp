@@ -13,6 +13,42 @@
 using namespace circt;
 using namespace comb;
 
+/// Compute known bits of `comb.shl(lhs, rhs)`, assuming some shift amount may
+/// be in bounds (`rhs.getMinValue() < bitWidth`).
+static KnownBits computeShlKnownBits(const KnownBits &lhs,
+                                     const KnownBits &rhs) {
+  unsigned bitWidth = lhs.getBitWidth();
+  bool mayOvershift = rhs.getMaxValue().uge(bitWidth);
+
+  // llvm::KnownBits::shl enumerates every possible shift amount, which is
+  // quadratic in the bitwidth. Only use it for narrow values or constant
+  // shift amounts.
+  if (bitWidth <= 64 || rhs.isConstant()) {
+    auto res = KnownBits::shl(lhs, rhs);
+    // llvm::KnownBits::shl treats shifts >= bitWidth as UB/poison, whereas
+    // comb.shl produces zero on overshift. If the shift amount may be
+    // >= bitWidth, the result may be zero, so no bit can be known-one.
+    if (mayOvershift)
+      res.One.clearAllBits();
+    return res;
+  }
+
+  // Otherwise, conservatively bound the known low zeros and the known high
+  // zeros/ones using the minimum and maximum (in-bounds) shift amounts.
+  unsigned minShift = rhs.getMinValue().getZExtValue();
+  unsigned maxShift = rhs.getMaxValue().getLimitedValue(bitWidth - 1);
+  KnownBits res(bitWidth);
+  res.Zero.setLowBits(
+      std::min(bitWidth, minShift + lhs.countMinTrailingZeros()));
+  unsigned leadingZeros = lhs.countMinLeadingZeros();
+  if (leadingZeros > maxShift)
+    res.Zero.setHighBits(leadingZeros - maxShift);
+  unsigned leadingOnes = lhs.countMinLeadingOnes();
+  if (!mayOvershift && leadingOnes > maxShift)
+    res.One.setHighBits(leadingOnes - maxShift);
+  return res;
+}
+
 /// Compute "known bits" information for a single operation defining `v`,
 /// delegating recursive operand queries to `computeChild`.
 KnownBits
@@ -155,29 +191,17 @@ comb::computeKnownBits(Value v,
     KnownBits rhs = computeChild(shlOp.getOperand(1));
     if (rhs.getMinValue().uge(bitWidth))
       return KnownBits::makeConstant(APInt::getZero(bitWidth));
-    KnownBits lhs = computeChild(shlOp.getOperand(0));
-    auto res = KnownBits::shl(lhs, rhs);
-    // llvm::KnownBits::shl treats shifts >= bitWidth as UB/poison, whereas
-    // comb.shl produces zero on overshift. If the shift amount may be
-    // >= bitWidth, the result may be zero, so no bit can be known-one.
-    if (rhs.getMaxValue().uge(bitWidth))
-      res.One.clearAllBits();
-    return res;
+    return computeShlKnownBits(computeChild(shlOp.getOperand(0)), rhs);
   }
 
-  // `shr(x, y)` is the known bits of `x` >> known bits of `y`.
+  // `shr(x, y)` is the known bits of `x` >> known bits of `y`, computed as
+  // `reverse(reverse(x) << y)`.
   if (auto shrOp = dyn_cast<ShrUOp>(op)) {
     KnownBits rhs = computeChild(shrOp.getOperand(1));
     if (rhs.getMinValue().uge(bitWidth))
       return KnownBits::makeConstant(APInt::getZero(bitWidth));
     KnownBits lhs = computeChild(shrOp.getOperand(0));
-    auto res = KnownBits::lshr(lhs, rhs);
-    // llvm::KnownBits::lshr treats shifts >= bitWidth as UB/poison, whereas
-    // comb.shru produces zero on overshift. If the shift amount may be
-    // >= bitWidth, the result may be zero, so no bit can be known-one.
-    if (rhs.getMaxValue().uge(bitWidth))
-      res.One.clearAllBits();
-    return res;
+    return computeShlKnownBits(lhs.reverseBits(), rhs).reverseBits();
   }
 
   return KnownBits(bitWidth);

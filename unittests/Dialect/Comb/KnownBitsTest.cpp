@@ -434,4 +434,93 @@ TEST(KnownBitsTest, DepthAndShortCircuit) {
   EXPECT_EQ(unknownBits.Zero, APInt(4, 0));
 }
 
+TEST(KnownBitsTest, WideShift) {
+  const char *ir = R"MLIR(
+    hw.module @wide(in %idx4: i4, in %idx12: i12, in %sel: i1) {
+      %c0_120 = hw.constant 0 : i120
+      %c0_123 = hw.constant 0 : i123
+      %c0_124 = hw.constant 0 : i124
+      %c0_3 = hw.constant 0 : i3
+      %c1_1 = hw.constant 1 : i1
+      %c1 = hw.constant 1 : i128
+      %c16 = hw.constant 16 : i128
+      %c64 = hw.constant 64 : i128
+      %ones = hw.constant -1 : i128
+      // Shift amounts in [0, 15], [16, 31], and [0, 15] u [128, 143].
+      %amt_0_15 = comb.concat %c0_124, %idx4 : i124, i4
+      %amt_16_31 = comb.concat %c0_123, %c1_1, %idx4 : i123, i1, i4
+      %amt_over = comb.concat %c0_120, %sel, %c0_3, %idx4 : i120, i1, i3, i4
+
+      %shl_onehot = comb.shl %c1, %amt_0_15 : i128
+      %shl_bounded = comb.shl %c16, %amt_16_31 : i128
+      %shl_ones = comb.shl %ones, %amt_0_15 : i128
+      %shl_ones_over = comb.shl %ones, %amt_over : i128
+      %shl_const = comb.shl %c16, %c16 : i128
+      %bit64 = comb.shl %c1, %c64 : i128
+      %shr_bit64 = comb.shru %bit64, %amt_0_15 : i128
+      %shr_ones = comb.shru %ones, %amt_16_31 : i128
+      %shr_ones_over = comb.shru %ones, %amt_over : i128
+
+      // Non-power-of-2 very wide shift.
+      %c1_4097 = hw.constant 1 : i4097
+      %c0_4085 = hw.constant 0 : i4085
+      %amt_4097 = comb.concat %c0_4085, %idx12 : i4085, i12
+      %shl_wide = comb.shl %c1_4097, %amt_4097 : i4097
+    }
+  )MLIR";
+
+  MLIRContext context;
+  context.loadDialect<hw::HWDialect>();
+  context.loadDialect<comb::CombDialect>();
+
+  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+
+  SymbolTable symbolTable(module.get());
+  auto mod = symbolTable.lookup<hw::HWModuleOp>("wide");
+  ASSERT_TRUE(mod);
+
+  SmallVector<KnownBits> kb;
+  for (Operation &op : *mod.getBodyBlock())
+    if (isa<comb::ShlOp, comb::ShrUOp>(op))
+      kb.push_back(comb::computeKnownBits(op.getResult(0)));
+  ASSERT_EQ(kb.size(), 10u);
+
+  // 1 << [0, 15]: top 112 bits known zero.
+  EXPECT_EQ(kb[0].Zero, APInt::getHighBitsSet(128, 112));
+  EXPECT_TRUE(kb[0].One.isZero());
+
+  // 16 << [16, 31]: low 20 bits and top 92 bits known zero.
+  EXPECT_EQ(kb[1].Zero,
+            APInt::getLowBitsSet(128, 20) | APInt::getHighBitsSet(128, 92));
+  EXPECT_TRUE(kb[1].One.isZero());
+
+  // -1 << [0, 15]: top 113 bits known one.
+  EXPECT_TRUE(kb[2].Zero.isZero());
+  EXPECT_EQ(kb[2].One, APInt::getHighBitsSet(128, 113));
+
+  // -1 << amt_over: may overshift to zero, so nothing is known.
+  EXPECT_TRUE(kb[3].isUnknown());
+
+  // 16 << 16: constant.
+  EXPECT_TRUE(kb[4].isConstant());
+  EXPECT_EQ(kb[4].getConstant(), APInt(128, 16) << 16);
+
+  // (1 << 64) >> [0, 15]: top 63 bits and low 49 bits known zero.
+  EXPECT_EQ(kb[6].Zero,
+            APInt::getHighBitsSet(128, 63) | APInt::getLowBitsSet(128, 49));
+  EXPECT_TRUE(kb[6].One.isZero());
+
+  // -1 >> [16, 31]: top 16 bits known zero, low 97 bits known one.
+  EXPECT_EQ(kb[7].Zero, APInt::getHighBitsSet(128, 16));
+  EXPECT_EQ(kb[7].One, APInt::getLowBitsSet(128, 97));
+
+  // -1 >> amt_over: may overshift to zero, so nothing is known.
+  EXPECT_TRUE(kb[8].isUnknown());
+
+  // 1 << [0, 4095] : i4097: top bit known zero.
+  EXPECT_EQ(kb[9].Zero, APInt::getHighBitsSet(4097, 1));
+  EXPECT_TRUE(kb[9].One.isZero());
+}
+
 } // namespace
