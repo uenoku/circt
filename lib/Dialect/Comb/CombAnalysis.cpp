@@ -9,9 +9,31 @@
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
 #include "llvm/Support/KnownBits.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace circt;
 using namespace comb;
+
+/// Maximum bitwidth for which non-constant shift known-bits analysis delegates
+/// to llvm::KnownBits::{shl,lshr}, which enumerates every possible shift amount
+/// in O(bitWidth^2 / 64). At <= 64 bits APInt is stored inline without heap
+/// allocations and the loop is bounded by 64 iterations.
+static constexpr unsigned kMaxExactShiftBitWidth = 64;
+
+/// Compute the maximum in-bounds (< bitWidth) shift amount consistent with
+/// `maxShiftAP = rhs.getMaxValue()`, assuming `rhs.getMinValue() < bitWidth`.
+static unsigned getMaxInBoundsShiftAmount(const APInt &maxShiftAP,
+                                          unsigned bitWidth) {
+  if (maxShiftAP.ult(bitWidth))
+    return maxShiftAP.getZExtValue();
+  if (llvm::isPowerOf2_32(bitWidth)) {
+    unsigned logWidth = llvm::Log2_32(bitWidth);
+    return logWidth ? maxShiftAP.extractBitsAsZExtValue(
+                          std::min(logWidth, bitWidth), 0)
+                    : 0;
+  }
+  return bitWidth - 1;
+}
 
 /// Compute "known bits" information for a single operation defining `v`,
 /// delegating recursive operand queries to `computeChild`.
@@ -88,9 +110,13 @@ comb::computeKnownBits(Value v,
   if (auto repOp = dyn_cast<ReplicateOp>(op)) {
     KnownBits inputBits = computeChild(repOp.getInput());
     unsigned elemWidth = inputBits.getBitWidth();
+    if (elemWidth == 0 || inputBits.isUnknown())
+      return KnownBits(bitWidth);
+    if (inputBits.isZero())
+      return KnownBits::makeConstant(APInt::getZero(bitWidth));
+    if (inputBits.isAllOnes())
+      return KnownBits::makeConstant(APInt::getAllOnes(bitWidth));
     KnownBits result(bitWidth);
-    if (elemWidth == 0)
-      return result;
     for (unsigned bitPos = 0; bitPos < bitWidth; bitPos += elemWidth)
       result.insertBits(inputBits, bitPos);
     return result;
@@ -152,31 +178,99 @@ comb::computeKnownBits(Value v,
 
   // `shl(x, y)` is the known bits of `x` << known bits of `y`.
   if (auto shlOp = dyn_cast<ShlOp>(op)) {
+    if (bitWidth == 0)
+      return KnownBits(0);
     KnownBits rhs = computeChild(shlOp.getOperand(1));
-    if (rhs.getMinValue().uge(bitWidth))
+    APInt minShiftAP = rhs.getMinValue();
+    if (minShiftAP.uge(bitWidth))
       return KnownBits::makeConstant(APInt::getZero(bitWidth));
     KnownBits lhs = computeChild(shlOp.getOperand(0));
-    auto res = KnownBits::shl(lhs, rhs);
-    // llvm::KnownBits::shl treats shifts >= bitWidth as UB/poison, whereas
-    // comb.shl produces zero on overshift. If the shift amount may be
-    // >= bitWidth, the result may be zero, so no bit can be known-one.
-    if (rhs.getMaxValue().uge(bitWidth))
-      res.One.clearAllBits();
+    if (lhs.isZero())
+      return lhs;
+    unsigned minShift = minShiftAP.getZExtValue();
+    if (lhs.isUnknown()) {
+      KnownBits res(bitWidth);
+      res.Zero.setLowBits(minShift);
+      return res;
+    }
+    if (rhs.isConstant()) {
+      lhs <<= minShift;
+      lhs.Zero.setLowBits(minShift);
+      return lhs;
+    }
+    APInt maxShiftAP = rhs.getMaxValue();
+    bool mayOvershift = maxShiftAP.uge(bitWidth);
+    if (bitWidth <= kMaxExactShiftBitWidth) {
+      auto res = KnownBits::shl(lhs, rhs);
+      // llvm::KnownBits::shl treats shifts >= bitWidth as UB/poison, whereas
+      // comb.shl produces zero on overshift. If the shift amount may be
+      // >= bitWidth, the result may be zero, so no bit can be known-one.
+      if (mayOvershift)
+        res.One.clearAllBits();
+      return res;
+    }
+    unsigned maxShift = getMaxInBoundsShiftAmount(maxShiftAP, bitWidth);
+    KnownBits res(bitWidth);
+    unsigned lowZeros =
+        minShift + std::min(bitWidth - minShift, lhs.countMinTrailingZeros());
+    res.Zero.setLowBits(lowZeros);
+    unsigned lz = lhs.countMinLeadingZeros();
+    if (lz > maxShift)
+      res.Zero.setHighBits(lz - maxShift);
+    if (!mayOvershift) {
+      unsigned lo = lhs.countMinLeadingOnes();
+      if (lo > maxShift)
+        res.One.setHighBits(lo - maxShift);
+    }
     return res;
   }
 
   // `shr(x, y)` is the known bits of `x` >> known bits of `y`.
   if (auto shrOp = dyn_cast<ShrUOp>(op)) {
+    if (bitWidth == 0)
+      return KnownBits(0);
     KnownBits rhs = computeChild(shrOp.getOperand(1));
-    if (rhs.getMinValue().uge(bitWidth))
+    APInt minShiftAP = rhs.getMinValue();
+    if (minShiftAP.uge(bitWidth))
       return KnownBits::makeConstant(APInt::getZero(bitWidth));
     KnownBits lhs = computeChild(shrOp.getOperand(0));
-    auto res = KnownBits::lshr(lhs, rhs);
-    // llvm::KnownBits::lshr treats shifts >= bitWidth as UB/poison, whereas
-    // comb.shru produces zero on overshift. If the shift amount may be
-    // >= bitWidth, the result may be zero, so no bit can be known-one.
-    if (rhs.getMaxValue().uge(bitWidth))
-      res.One.clearAllBits();
+    if (lhs.isZero())
+      return lhs;
+    unsigned minShift = minShiftAP.getZExtValue();
+    if (lhs.isUnknown()) {
+      KnownBits res(bitWidth);
+      res.Zero.setHighBits(minShift);
+      return res;
+    }
+    if (rhs.isConstant()) {
+      lhs >>= minShift;
+      lhs.Zero.setHighBits(minShift);
+      return lhs;
+    }
+    APInt maxShiftAP = rhs.getMaxValue();
+    bool mayOvershift = maxShiftAP.uge(bitWidth);
+    if (bitWidth <= kMaxExactShiftBitWidth) {
+      auto res = KnownBits::lshr(lhs, rhs);
+      // llvm::KnownBits::lshr treats shifts >= bitWidth as UB/poison, whereas
+      // comb.shru produces zero on overshift. If the shift amount may be
+      // >= bitWidth, the result may be zero, so no bit can be known-one.
+      if (mayOvershift)
+        res.One.clearAllBits();
+      return res;
+    }
+    unsigned maxShift = getMaxInBoundsShiftAmount(maxShiftAP, bitWidth);
+    KnownBits res(bitWidth);
+    unsigned highZeros =
+        minShift + std::min(bitWidth - minShift, lhs.countMinLeadingZeros());
+    res.Zero.setHighBits(highZeros);
+    unsigned tz = lhs.countMinTrailingZeros();
+    if (tz > maxShift)
+      res.Zero.setLowBits(tz - maxShift);
+    if (!mayOvershift) {
+      unsigned to = lhs.countMinTrailingOnes();
+      if (to > maxShift)
+        res.One.setLowBits(to - maxShift);
+    }
     return res;
   }
 

@@ -434,4 +434,148 @@ TEST(KnownBitsTest, DepthAndShortCircuit) {
   EXPECT_EQ(unknownBits.Zero, APInt(4, 0));
 }
 
+TEST(KnownBitsTest, WideShiftAndReplicate) {
+  const char *wideIR = R"MLIR(
+    hw.module @wide(in %idx4: i4, in %idx12: i12, in %x: i128, in %sel: i1,
+                    in %np2_idx: i10) {
+      %c0_128 = hw.constant 0 : i128
+      %c1_128 = hw.constant 1 : i128
+      %c16_128 = hw.constant 16 : i128
+      %c_allones_128 = hw.constant -1 : i128
+      %c0_124 = hw.constant 0 : i124
+      %c0_123 = hw.constant 0 : i123
+      %c1_1 = hw.constant 1 : i1
+      %c0_1 = hw.constant 0 : i1
+
+      // Shift amount in [0, 15] (no overshift).
+      %amt_0_15 = comb.concat %c0_124, %idx4 : i124, i4
+      // Shift amount in [16, 31] (no overshift, minShift = 16).
+      %amt_16_31 = comb.concat %c0_123, %c1_1, %idx4 : i123, i1, i4
+      // Shift amount in [0, 15] union [128, 143] (power-of-2 width, may overshift).
+      %c0_120 = hw.constant 0 : i120
+      %c0_3 = hw.constant 0 : i3
+      %amt_over = comb.concat %c0_120, %sel, %c0_3, %idx4 : i120, i1, i3, i4
+
+      // 1 << [0, 15] : i128 -> top 112 bits known zero, low 16 unknown.
+      %shl_onehot = comb.shl %c1_128, %amt_0_15 : i128
+      // 16 << [16, 31] : i128 -> low 20 bits known zero (16 + 4), top 92 bits known zero (123 - 31).
+      %shl_bounded = comb.shl %c16_128, %amt_16_31 : i128
+      // (-1) << [0, 15] : i128 -> top 113 bits known one (128 - 15).
+      %shl_ones = comb.shl %c_allones_128, %amt_0_15 : i128
+      // (-1) << amt_over : i128 -> may overshift, so no known ones, no known zeros.
+      %shl_ones_over = comb.shl %c_allones_128, %amt_over : i128
+      // 1 << amt_over : i128 -> max in-bounds shift is 15, top 112 bits still known zero.
+      %shl_onehot_over = comb.shl %c1_128, %amt_over : i128
+      // Constant wide shift: 16 << 16 : i128.
+      %shl_const = comb.shl %c16_128, %c16_128 : i128
+      // Zero LHS wide shift: 0 << %x : i128.
+      %shl_zero = comb.shl %c0_128, %x : i128
+
+      // Logical right shift on i128:
+      // 16 >> [0, 15] : i128 -> top 123 bits known zero (lz=123), low 0 unknown (tz=4 <= 15).
+      %shr_16 = comb.shru %c16_128, %amt_0_15 : i128
+      // (1 << 64) >> [0, 15] : i128 -> tz=64, lz=63 -> top 63 bits zero, low 49 bits zero (64-15).
+      %c64_128 = hw.constant 64 : i128
+      %bit64 = comb.shl %c1_128, %c64_128 : i128
+      %shr_bit64 = comb.shru %bit64, %amt_0_15 : i128
+      // (-1) >> [16, 31] : i128 -> top 16 bits zero, low 97 bits one (128 - 31).
+      %shr_ones = comb.shru %c_allones_128, %amt_16_31 : i128
+      // (-1) >> amt_over : i128 -> may overshift, no known ones, no known zeros.
+      %shr_ones_over = comb.shru %c_allones_128, %amt_over : i128
+
+      // Non-power-of-2 very wide shift (4097-bit): must remain fast and sound.
+      %c1_4097 = hw.constant 1 : i4097
+      %c0_4085 = hw.constant 0 : i4085
+      %amt_4097 = comb.concat %c0_4085, %idx12 : i4085, i12
+      %shl_wide = comb.shl %c1_4097, %amt_4097 : i4097
+
+      // Wide 1-bit replicate fast paths.
+      %rep_unk = comb.replicate %sel : (i1) -> i4097
+      %rep_zero = comb.replicate %c0_1 : (i1) -> i4097
+      %rep_ones = comb.replicate %c1_1 : (i1) -> i4097
+    }
+  )MLIR";
+
+  MLIRContext context;
+  context.loadDialect<hw::HWDialect>();
+  context.loadDialect<comb::CombDialect>();
+
+  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(wideIR, &context);
+  ASSERT_TRUE(module);
+
+  SymbolTable symbolTable(module.get());
+  auto mod = symbolTable.lookup<hw::HWModuleOp>("wide");
+  ASSERT_TRUE(mod);
+
+  SmallVector<Operation *> ops;
+  for (Operation &op : *mod.getBodyBlock())
+    if (isa<comb::ShlOp, comb::ShrUOp, comb::ReplicateOp>(op))
+      ops.push_back(&op);
+  ASSERT_EQ(ops.size(), 16u);
+
+  // %shl_onehot: 1 << [0, 15] : i128
+  KnownBits kb = comb::computeKnownBits(ops[0]->getResult(0));
+  EXPECT_EQ(kb.Zero, APInt::getHighBitsSet(128, 112));
+  EXPECT_TRUE(kb.One.isZero());
+
+  // %shl_bounded: 16 << [16, 31] : i128
+  kb = comb::computeKnownBits(ops[1]->getResult(0));
+  EXPECT_EQ(kb.Zero,
+            APInt::getLowBitsSet(128, 20) | APInt::getHighBitsSet(128, 92));
+  EXPECT_TRUE(kb.One.isZero());
+
+  // %shl_ones: (-1) << [0, 15] : i128
+  kb = comb::computeKnownBits(ops[2]->getResult(0));
+  EXPECT_TRUE(kb.Zero.isZero());
+  EXPECT_EQ(kb.One, APInt::getHighBitsSet(128, 113));
+
+  // %shl_ones_over: (-1) << amt_over : i128
+  kb = comb::computeKnownBits(ops[3]->getResult(0));
+  EXPECT_TRUE(kb.isUnknown());
+
+  // %shl_onehot_over: 1 << amt_over : i128
+  kb = comb::computeKnownBits(ops[4]->getResult(0));
+  EXPECT_EQ(kb.Zero, APInt::getHighBitsSet(128, 112));
+  EXPECT_TRUE(kb.One.isZero());
+
+  // %shl_const: 16 << 16 : i128
+  kb = comb::computeKnownBits(ops[5]->getResult(0));
+  EXPECT_TRUE(kb.isConstant());
+  EXPECT_EQ(kb.getConstant(), APInt(128, 16) << 16);
+
+  // %shl_zero: 0 << %x : i128
+  kb = comb::computeKnownBits(ops[6]->getResult(0));
+  EXPECT_TRUE(kb.isZero());
+
+  // %shr_16: 16 >> [0, 15] : i128
+  kb = comb::computeKnownBits(ops[7]->getResult(0));
+  EXPECT_EQ(kb.Zero, APInt::getHighBitsSet(128, 123));
+  EXPECT_TRUE(kb.One.isZero());
+
+  // ops[8] is %bit64 = 1 << 64; ops[9] is %shr_bit64 = %bit64 >> [0, 15]
+  kb = comb::computeKnownBits(ops[9]->getResult(0));
+  EXPECT_EQ(kb.Zero,
+            APInt::getHighBitsSet(128, 63) | APInt::getLowBitsSet(128, 49));
+  EXPECT_TRUE(kb.One.isZero());
+
+  // %shr_ones: (-1) >> [16, 31] : i128
+  kb = comb::computeKnownBits(ops[10]->getResult(0));
+  EXPECT_EQ(kb.Zero, APInt::getHighBitsSet(128, 16));
+  EXPECT_EQ(kb.One, APInt::getLowBitsSet(128, 97));
+
+  // %shr_ones_over: (-1) >> amt_over : i128
+  kb = comb::computeKnownBits(ops[11]->getResult(0));
+  EXPECT_TRUE(kb.isUnknown());
+
+  // %shl_wide: 1 << [0, 4095] : i4097 -> top bit (4096) known zero.
+  kb = comb::computeKnownBits(ops[12]->getResult(0));
+  EXPECT_EQ(kb.Zero, APInt::getHighBitsSet(4097, 1));
+  EXPECT_TRUE(kb.One.isZero());
+
+  // Wide 1-bit replicates.
+  EXPECT_TRUE(comb::computeKnownBits(ops[13]->getResult(0)).isUnknown());
+  EXPECT_TRUE(comb::computeKnownBits(ops[14]->getResult(0)).isZero());
+  EXPECT_TRUE(comb::computeKnownBits(ops[15]->getResult(0)).isAllOnes());
+}
+
 } // namespace
